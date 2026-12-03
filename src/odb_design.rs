@@ -455,6 +455,10 @@ pub struct DbOrder {
     /// positions they were appended to (after every listed one). The listed ranks stay put.
     appended_insts: HashMap<u32, usize>,
     appended_nets: HashMap<u32, usize>,
+    /// Held order: the positions whose instance or net was destroyed since, left as empty slots.
+    /// The id of a listed one may be in use again, by one appended.
+    dead_insts: std::collections::HashSet<usize>,
+    dead_nets: std::collections::HashSet<usize>,
 }
 
 impl DbOrder {
@@ -480,49 +484,100 @@ impl DbOrder {
             net_ids.push(id);
             net_slot.insert(n.name.clone(), id);
         }
-        Some(DbOrder { inst_id, inst_ids, net_ids, net_slot, appended_insts: HashMap::new(), appended_nets: HashMap::new() })
+        Some(DbOrder { inst_id, inst_ids, net_ids, net_slot, appended_insts: HashMap::new(), appended_nets: HashMap::new(), dead_insts: Default::default(), dead_nets: Default::default() })
     }
 
     /// A listed instance's position.
     fn inst_pos(&self, name: &str) -> Option<usize> {
-        let id = self.inst_id.get(name)?;
-        self.inst_ids.binary_search(id).ok().or_else(|| self.appended_insts.get(id).copied())
+        self.inst_pos_by_id(*self.inst_id.get(name)?)
+    }
+
+    /// The position of the instance that has the id now.
+    fn inst_pos_by_id(&self, id: u32) -> Option<usize> {
+        live_pos(id, &self.inst_ids, &self.appended_insts, &self.dead_insts)
     }
 
     /// A listed net's position, by id.
     fn net_pos(&self, id: u32) -> Option<usize> {
-        self.net_ids.binary_search(&id).ok().or_else(|| self.appended_nets.get(&id).copied())
+        live_pos(id, &self.net_ids, &self.appended_nets, &self.dead_nets)
     }
 
-    /// Whether the netlist is in the database's order (nothing appended out of it).
+    /// The instance destroyed (held order): its slot is left empty, its id free.
+    fn destroy_inst(&mut self, name: &str) -> Option<usize> {
+        let k = self.inst_pos(name)?;
+        let id = self.inst_id.remove(name)?;
+        self.appended_insts.remove(&id);
+        self.dead_insts.insert(k);
+        Some(k)
+    }
+
+    /// The net destroyed (held order), by the name it was listed under.
+    fn destroy_net(&mut self, name: &str) -> Option<usize> {
+        let k = self.net_slot_pos(name)?;
+        let id = self.net_slot.remove(name)?;
+        self.appended_nets.remove(&id);
+        self.dead_nets.insert(k);
+        Some(k)
+    }
+
+    /// Whether the netlist is in the database's order (nothing appended out of it, no slot empty).
     fn in_db_order(&self) -> bool {
-        self.appended_insts.is_empty() && self.appended_nets.is_empty()
+        self.appended_insts.is_empty() && self.appended_nets.is_empty() && self.dead_insts.is_empty() && self.dead_nets.is_empty()
     }
 
     /// The database's order of a netlist this order describes: each position's id, ascending —
-    /// `(instance positions, net positions)` in that order. The id ranks of the listed ones are
-    /// their positions; an appended one's id is its key.
+    /// `(instance positions, net positions)` in that order, the empty slots left out. The id ranks
+    /// of the listed ones are their positions; an appended one's id is its key.
     fn db_permutation(&self) -> (Vec<usize>, Vec<usize>) {
-        let by_id = |listed: &[u32], appended: &HashMap<u32, usize>| -> Vec<usize> {
-            let mut all: Vec<(u32, usize)> = listed.iter().enumerate().map(|(k, &id)| (id, k)).chain(appended.iter().map(|(&id, &k)| (id, k))).collect();
+        let by_id = |listed: &[u32], appended: &HashMap<u32, usize>, dead: &std::collections::HashSet<usize>| -> Vec<usize> {
+            let mut all: Vec<(u32, usize)> = listed.iter().enumerate().map(|(k, &id)| (id, k)).filter(|(_, k)| !dead.contains(k)).chain(appended.iter().map(|(&id, &k)| (id, k))).collect();
             all.sort_unstable();
             all.into_iter().map(|(_, k)| k).collect()
         };
-        (by_id(&self.inst_ids, &self.appended_insts), by_id(&self.net_ids, &self.appended_nets))
+        (by_id(&self.inst_ids, &self.appended_insts, &self.dead_insts), by_id(&self.net_ids, &self.appended_nets, &self.dead_nets))
     }
 
     /// After [`DbOrder::db_permutation`] is applied: every id listed at its rank.
     fn settle(&mut self) {
-        self.inst_ids.extend(self.appended_insts.drain().map(|(id, _)| id));
-        self.inst_ids.sort_unstable();
-        self.net_ids.extend(self.appended_nets.drain().map(|(id, _)| id));
-        self.net_ids.sort_unstable();
+        for (ids, appended, dead) in [(&mut self.inst_ids, &mut self.appended_insts, &mut self.dead_insts), (&mut self.net_ids, &mut self.appended_nets, &mut self.dead_nets)] {
+            let mut k = 0;
+            ids.retain(|_| {
+                k += 1;
+                !dead.contains(&(k - 1))
+            });
+            ids.extend(appended.drain().map(|(id, _)| id));
+            ids.sort_unstable();
+            dead.clear();
+        }
     }
 
     /// A listed net's position, by name.
     fn net_slot_pos(&self, name: &str) -> Option<usize> {
         self.net_pos(*self.net_slot.get(name)?)
     }
+}
+
+/// The position of the object that has `id` now: the one appended with it (a destroyed one's id is
+/// used again), else the listed one at its rank unless that was destroyed.
+fn live_pos(id: u32, listed: &[u32], appended: &HashMap<u32, usize>, dead: &std::collections::HashSet<usize>) -> Option<usize> {
+    appended.get(&id).copied().or_else(|| listed.binary_search(&id).ok().filter(|k| !dead.contains(k)))
+}
+
+/// A net's pins as the full read lists them: its instance terminals, then its ports. `None` when
+/// one is on an instance `pos_of` does not place.
+fn read_net_pins(db: &Db, net: &str, ports: &[(String, vyges_sta::netlist::PortDir)], pos_of: &dyn Fn(&str) -> Option<usize>) -> Option<Vec<vyges_sta::netlist::Conn>> {
+    use vyges_sta::netlist::Conn;
+    let mut pins = Vec::new();
+    for iterm in db.net_iterms(net) {
+        let (inst, term) = iterm.rsplit_once('/').unwrap_or((&iterm, ""));
+        pins.push(Conn::Inst(pos_of(inst)?, term.to_string()));
+    }
+    for bterm in db.net_bterms(net) {
+        if let Some(p) = ports.iter().position(|(n, _)| *n == bterm) {
+            pins.push(Conn::Port(p));
+        }
+    }
+    Some(pins)
 }
 
 /// [`CliDesign::edited_netlist`]'s answer: the next netlist, whether it differs from the one it
@@ -587,10 +642,11 @@ fn shifted(at: &[usize], k: usize) -> usize {
 }
 
 /// The netlist `nl` permuted (`inst_order[new] = old position`, the same for `net_order`), each
-/// pin's instance index moved with its instance; a net whose indices all stay is shared.
+/// pin's instance index moved with its instance; a net whose indices all stay is shared. A position
+/// in neither order (an empty slot) is dropped.
 fn reordered(nl: &vyges_sta::netlist::Netlist, inst_order: &[usize], net_order: &[usize]) -> vyges_sta::netlist::Netlist {
     use vyges_sta::netlist::{Conn, Net};
-    let mut new_pos = vec![0usize; inst_order.len()];
+    let mut new_pos = vec![0usize; nl.insts.len()];
     for (j, &k) in inst_order.iter().enumerate() {
         new_pos[k] = j;
     }
@@ -1026,13 +1082,13 @@ impl CliDesign<'_> {
             if j > 0 && made[j - 1].0 == *id {
                 return bail("an instance named twice");
             }
-            if ord.appended_insts.contains_key(id) {
+            if ord.inst_pos_by_id(*id).is_some() {
                 return bail("a new instance at a listed id");
             }
             match ord.inst_ids.binary_search(id) {
+                // held order: after every listed instance, whatever its id (a destroyed one's too)
+                _ if self.timer.hold_order => at.push(old.insts.len()),
                 Ok(_) => return bail("a new instance at a listed id"),
-                // held order: after every listed instance, whatever its id
-                Err(_) if self.timer.hold_order => at.push(old.insts.len()),
                 Err(p) => at.push(p),
             }
         }
@@ -1183,6 +1239,92 @@ impl CliDesign<'_> {
         }
         self.inst_pos = Some((std::sync::Weak::new(), ord));
         Some(Edited { nl, changed, old: kept, joined })
+    }
+
+    /// After `Resizer::removeBuffer` in held order ([`Design::hold_netlist_order`]): the buffer's
+    /// slot and the merged-away net's are left EMPTY, the survivor's pins read again, nothing else
+    /// moved — the full read cost every instance, net and terminal name per buffer removed.
+    ///
+    /// Rule (`removeBuffer`): the surviving net keeps its id; it may take the removed net's name
+    /// (with no callback), so its slot is found by id. `other`: the nets on the buffer's other
+    /// terminals, each a pin short where the netlist lists it.
+    fn refresh_removed(&mut self, inst: &str, master: &str, in_net: &str, out_net: &str, survivor: &str, other: &[String]) -> Result<(), String> {
+        if !self.timer.hold_order || std::env::var_os("VYGES_RSZ_FULL_REFRESH").is_some() {
+            return self.refresh();
+        }
+        let _p = crate::prof::Span::new(0);
+        // the edit's callbacks are behind this refresh: none is replayed by the next
+        if self.timer.on || self.skip_log {
+            let raw = self.take_edit_log();
+            self.timer.raw_pending.extend(raw);
+        }
+        let Some(edited) = self.removed_netlist(inst, in_net, out_net, survivor, other) else {
+            self.refresh()?;
+            // ⚠️ O(design): read once, so the next removal is made in place
+            self.inst_pos = DbOrder::read(self.db, &self.netlist).map(|ord| (std::sync::Arc::downgrade(&self.netlist), ord));
+            return Ok(());
+        };
+        for (term, _) in self.db.master_mterms(master).map_err(|e| e.to_string())? {
+            self.info.pin_id.remove(&format!("{inst}/{term}"));
+        }
+        self.info.dont_touch_insts.remove(inst);
+        self.info.fixed_insts.remove(inst);
+        for n in [in_net, out_net] {
+            self.info.dont_touch.remove(n);
+            self.info.abutment.remove(n);
+            self.info.unplaced_sig_type.remove(n);
+        }
+        let mut read: BTreeSet<String> = other.iter().cloned().collect();
+        read.insert(survivor.to_string());
+        let r = self.refresh_finish(edited, &[], &read);
+        read.extend([in_net.to_string(), out_net.to_string()]);
+        self.refreshed(&read);
+        r
+    }
+
+    /// [`CliDesign::refresh_removed`]'s netlist, `None` (nothing changed but the order dropped) when
+    /// the kept order does not bear it out: none kept, a name not listed, no output net.
+    fn removed_netlist(&mut self, inst: &str, in_net: &str, out_net: &str, survivor: &str, other: &[String]) -> Option<Edited> {
+        use vyges_sta::netlist::Net;
+        let mut ord = match self.inst_pos.take() {
+            Some((w, ord)) if std::sync::Weak::ptr_eq(&w, &std::sync::Arc::downgrade(&self.netlist)) => ord,
+            _ => return bail("no order kept for this netlist"),
+        };
+        let (Some(a), Some(b)) = (ord.net_slot_pos(in_net), ord.net_slot_pos(out_net)) else { return bail("a removed buffer's net not listed") };
+        let keep_id = self.db.net_id(survivor).ok()?;
+        let keep = ord.net_pos(keep_id)?;
+        let gone_name = match keep {
+            k if k == a && a != b => out_net,
+            k if k == b && a != b => in_net,
+            _ => return bail("the surviving net is neither of the buffer's"),
+        };
+        let Some(k) = ord.destroy_inst(inst) else { return bail("a removed buffer not listed") };
+        let gone = ord.destroy_net(gone_name)?;
+        // the survivor's name now: its slot found by id, its old name out
+        ord.net_slot.remove(in_net);
+        ord.net_slot.remove(out_net);
+        ord.net_slot.insert(survivor.to_string(), keep_id);
+        let mut replaced = Vec::new();
+        for net in std::iter::once(survivor).chain(other.iter().map(String::as_str)) {
+            let Some(slot) = ord.net_slot_pos(net) else { continue };
+            let pins = read_net_pins(self.db, net, &self.netlist.ports, &|i| ord.inst_pos(i))?;
+            if pins.is_empty() {
+                return bail("a listed net left pinless");
+            }
+            replaced.push((slot, Net { name: net.to_string(), pins }));
+        }
+        let kept = std::env::var_os("VYGES_RSZ_CHECK_REFRESH").is_some().then(|| self.netlist.clone());
+        let mut nl = std::sync::Arc::try_unwrap(std::mem::take(&mut self.netlist)).unwrap_or_else(|shared| (*shared).clone());
+        let d = &mut self.timer.slots;
+        d.insts.extend([k]);
+        d.nets.extend(replaced.iter().map(|(s, _)| *s).chain([gone]));
+        nl.insts[k] = vyges_sta::netlist::inst("", "");
+        nl.nets[gone] = Net::default().into();
+        for (s, n) in replaced {
+            nl.nets[s] = n.into();
+        }
+        self.inst_pos = Some((std::sync::Weak::new(), ord));
+        Some(Edited { nl, changed: true, old: kept, joined: HashMap::new() })
     }
 
     /// The rest of [`CliDesign::refresh_touched`] on an edited netlist: the per-net and
@@ -2260,7 +2402,7 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
         if self.sdc_nets.remove(&in_net) | self.sdc_nets.remove(&out_net) {
             self.sdc_nets.insert(survivor.clone());
         }
-        self.refresh()?;
+        self.refresh_removed(inst, &master, &in_net, &out_net, &survivor, &supplies)?;
         Ok(vyges_rsz::repair_setup::RemovedBuffer { in_net, out_net, survivor })
     }
 }
@@ -2669,6 +2811,8 @@ mod held_order_tests {
             net_slot: HashMap::new(),
             appended_insts: appended_insts.iter().copied().collect(),
             appended_nets: appended_nets.iter().copied().collect(),
+            dead_insts: Default::default(),
+            dead_nets: Default::default(),
         };
         assert!(order(&[], &[]).in_db_order());
         // ids 3 and 7 freed earlier and reused: appended at 3 and 4, their ranks are 1 and 3
@@ -2697,6 +2841,52 @@ mod held_order_tests {
         o.settle();
         assert!(o.in_db_order());
         assert_eq!((o.inst_ids, o.net_ids), (vec![2, 3, 5, 7, 9], vec![1, 4, 8]));
+    }
+
+    /// Rule (odb `dbTable::destroy` pushes the id on the free list, the next `create` pops it): an
+    /// instance or net destroyed in held order leaves its slot empty; the next one made has its id
+    /// and is appended. The id finds the one that has it now, and settling drops the empty slots.
+    #[test]
+    fn a_destroyed_id_used_again_finds_the_new_one_and_settles_without_the_empty_slots() {
+        let ids = |l: &[(&str, u32)]| l.iter().map(|&(n, i)| (n.to_string(), i)).collect::<HashMap<_, _>>();
+        let mut o = DbOrder {
+            inst_id: ids(&[("u2", 2), ("u5", 5), ("u9", 9)]),
+            inst_ids: vec![2, 5, 9],
+            net_ids: vec![4, 8],
+            net_slot: ids(&[("n4", 4), ("n8", 8)]),
+            appended_insts: HashMap::new(),
+            appended_nets: HashMap::new(),
+            dead_insts: Default::default(),
+            dead_nets: Default::default(),
+        };
+        assert_eq!((o.destroy_inst("u5"), o.destroy_net("n4")), (Some(1), Some(0)));
+        assert!(!o.in_db_order());
+        assert_eq!((o.inst_pos("u5"), o.inst_pos_by_id(5), o.net_pos(4)), (None, None, None));
+        assert_eq!(o.destroy_inst("u5"), None, "once");
+        // the ids used again, appended
+        o.inst_id.insert("b".into(), 5);
+        o.appended_insts.insert(5, 3);
+        o.net_slot.insert("m".into(), 4);
+        o.appended_nets.insert(4, 2);
+        assert_eq!((o.inst_pos("b"), o.net_slot_pos("m")), (Some(3), Some(2)));
+        assert_eq!(o.db_permutation(), (vec![0, 3, 2], vec![2, 1]));
+        let pin = |i: usize| Conn::Inst(i, "A".into());
+        let held = Netlist {
+            insts: [("u2", "buf"), ("", ""), ("u9", "buf"), ("b", "buf")].iter().map(|(n, m)| vyges_sta::netlist::inst(*n, *m)).collect(),
+            ports: vec![],
+            nets: vec![Net::default().into(), Net { name: "n8".into(), pins: vec![pin(0), pin(2)] }.into(), Net { name: "m".into(), pins: vec![pin(3)] }.into()],
+        };
+        let (io, no) = o.db_permutation();
+        let settled = reordered(&held, &io, &no);
+        assert_eq!(settled.insts.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["u2", "b", "u9"]);
+        assert_eq!(settled.nets.iter().map(|n| (n.name.as_str(), n.pins.clone())).collect::<Vec<_>>(), [("m", vec![pin(1)]), ("n8", vec![pin(0), pin(2)])]);
+        // destroyed in turn, then settled: what is left, at its ranks
+        assert_eq!((o.destroy_inst("b"), o.destroy_net("m")), (Some(3), Some(2)));
+        assert_eq!(o.db_permutation(), (vec![0, 2], vec![1]));
+        o.settle();
+        assert!(o.in_db_order());
+        assert_eq!((&o.inst_ids, &o.net_ids), (&vec![2, 9], &vec![8]));
+        assert_eq!((o.inst_pos("u9"), o.net_slot_pos("n8")), (Some(1), Some(0)));
     }
 
     /// A net whose instances all keep their positions is the same allocation after the reorder.
