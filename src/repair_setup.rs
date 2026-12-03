@@ -1014,7 +1014,7 @@ fn expand_path(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[BTr
 #[allow(clippy::too_many_arguments)]
 fn restage(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[BTreeSet<usize>], design: &dyn Design, view: &PathView, ideal: &BTreeSet<usize>) -> Result<PathView, String> {
     let (g, search) = (&gs[view.scene], &ss[view.scene]);
-    let find = |pin: &str, is_driver: bool| (0..g.vertices.len()).position(|x| g.vname(x) == pin && g.vertices[x].is_driver == is_driver);
+    let find = |pin: &str, is_driver: bool| vertex_at(g, pin, is_driver);
     let chain = refind_chain(&view.chain, find, &search.paths)?;
     let mut out = view_of_chain(ctx, gs, ss, cs, design, view.scene, &chain, view.start, ideal);
     for seg in &view.latch_segments {
@@ -1184,7 +1184,7 @@ fn view_of_chain(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[B
 /// driver arc is timed in its arrival path's scene.
 fn probe_rebuffer(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTreeSet<usize>], design: &dyn Design, drvr_name: &str) -> RebufProbe {
     let g = &gs[0];
-    let Some(drvr) = (0..g.vertices.len()).position(|x| g.vname(x) == drvr_name && g.vertices[x].is_driver) else { return RebufProbe::Skip };
+    let Some(drvr) = vertex_at(g, drvr_name, true) else { return RebufProbe::Skip };
     let vx = &g.vertices[drvr];
     if vx.lib.is_none() {
         return RebufProbe::Warn(format!("[WARNING RSZ-2020] rebuffering does not support top port as the driver pin: {}", g.vname(drvr)));
@@ -1943,7 +1943,7 @@ fn annotate_load_slacks(gs: &[Graph<'_>], ss: &[Search<'_, '_>], bn: &crate::buf
             let mut req: Option<(usize, usize, vyges_sta::search::Path)> = None;
             let mut min_slack = INF;
             for (k, (g, search)) in gs.iter().zip(ss).enumerate() {
-                let Some(v) = (0..g.vertices.len()).position(|x| g.vname(x) == name && !g.vertices[x].is_driver) else { continue };
+                let Some(v) = vertex_at(g, name, false) else { continue };
                 for p in search.paths[v].iter().filter(|p| p.tag.mm == MAX) {
                     let s = p.required - p.arrival;
                     if fuzzy::less(s, min_slack) {
@@ -4304,7 +4304,7 @@ impl Repair<'_, '_> {
             let (g, s) = (&gs[0], &ss[0]);
             let mut out = Vec::with_capacity(pins.len());
             for pin in pins {
-                let Some(dv) = (0..g.vertices.len()).position(|x| g.vname(x) == *pin && g.vertices[x].is_driver) else { continue };
+                let Some(dv) = vertex_at(g, pin, true) else { continue };
                 let load = effort_delays(g, s, dv).map_or(-INF, |(l, _)| l);
                 let mut tns = 0.0f32;
                 for &e in g.out_edges[dv].iter().rev() {
@@ -5820,7 +5820,7 @@ impl Repair<'_, '_> {
         timed_all(ctx, design, &mut self.timer, edits, |gs, ss, _| {
             let (g, s) = (&gs[0], &ss[0]);
             let par = design.parasitics(0);
-            let Some(dv) = (0..g.vertices.len()).position(|x| g.vname(x) == drvr && g.vertices[x].is_driver) else { return Ok(Vec::new()) };
+            let Some(dv) = vertex_at(g, drvr, true) else { return Ok(Vec::new()) };
             let vertex_of = |name: &str, drv: bool| (0..g.vertices.len()).position(|x| g.vname(x) == name && g.vertices[x].is_driver == drv).or_else(|| (0..g.vertices.len()).position(|x| g.vname(x) == name));
             let mut out = Vec::new();
             for &e in g.out_edges[dv].iter().rev() {
