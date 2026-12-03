@@ -1035,11 +1035,11 @@ fn refind_chain(keys: &[ChainKey], find: impl Fn(&str, bool) -> Option<usize>, p
             None => None,
         };
         let same = |t: &vyges_sta::search::Tag| {
-            let mut want = key.tag;
+            let mut want = *key.tag;
             if let (Some(c), Some(now)) = (want.crpr.as_mut(), crpr_now) {
                 c.vertex = now;
             }
-            *t == want
+            **t == want
         };
         let p = paths.get(v).and_then(|ps| ps.iter().find(|q| same(&q.tag))).ok_or_else(|| format!("pin {} has no path with tag {:?}", key.pin, key.tag))?;
         chain.push((v, *p));
@@ -6732,8 +6732,8 @@ mod tests {
     // the values the timer has now, prev pointers included. A pin or tag gone is no path.
     #[test]
     fn a_later_target_rereads_its_pins_and_tags_on_the_changed_timer() {
-        use vyges_sta::search::{Path, Prev, Tag};
-        let tag = |rf| Tag { rf, mm: MAX, clk_edge: Some(0), is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false };
+        use vyges_sta::search::{Path, Prev, Tag, TagData};
+        let tag = |rf| Tag::new(TagData { rf, mm: MAX, clk_edge: Some(0), is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false });
         let path = |rf, arrival: f32, prev: Option<Prev>| Path { tag: tag(rf), arrival, required: 1.0, prev };
         let keys = vec![
             ChainKey { pin: "r1/Q".into(), is_driver: true, tag: tag(0), crpr_pin: None },
@@ -6754,10 +6754,8 @@ mod tests {
         // A clock path's tag names its CRPR clock vertex: ranked when buf/Z was vertex 5, found
         // again now it is vertex 0 (the graph rebuilt after the edit).
         use vyges_sta::search::CrprPath;
-        let mut ck_then = tag(0);
-        ck_then.crpr = Some(CrprPath { vertex: 5, rf: 0, mm: MAX, clk_edge: 0 });
-        let mut ck_now = ck_then;
-        ck_now.crpr = Some(CrprPath { vertex: 0, rf: 0, mm: MAX, clk_edge: 0 });
+        let ck = |vertex| Tag::new(TagData { crpr: Some(CrprPath { vertex, rf: 0, mm: MAX, clk_edge: 0 }), ..*tag(0) });
+        let (ck_then, ck_now) = (ck(5), ck(0));
         let ck = vec![ChainKey { pin: "r1/Q".into(), is_driver: true, tag: ck_then, crpr_pin: Some(("buf/Z".into(), true)) }];
         let p_now = vec![vec![], vec![Path { tag: ck_now, arrival: 0.3, required: 1.0, prev: None }], vec![]];
         assert_eq!(refind_chain(&ck, find, &p_now).expect("the CRPR vertex matched by pin").first().map(|(_, p)| p.arrival), Some(0.3));
