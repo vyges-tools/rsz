@@ -2101,6 +2101,11 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
     if !timing_runs.is_empty() {
         report["repair_timing"] = json!(timing_runs.runs);
     }
+    // A timing step refused after another command's repair: the status is that command's, so the
+    // reason has its own key (global placement reads it when the slacks it asked for are missing).
+    if let Some(why) = &timing_stop {
+        report["timing_stop"] = json!(why);
+    }
     if !tie_runs.is_empty() {
         // A command that left nothing to do (or had nothing to check), then ties inserted: the
         // design was changed. Ties checked after a vacuous command: a CHECKED nothing-to-do.
