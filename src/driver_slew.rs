@@ -29,11 +29,15 @@ pub struct Driver<'a> {
 /// slew at the lumped load from the slew on the instance's own input pin (for a register
 /// clock-to-Q arc from an ideal clock pin, the ideal clock's slew at max — `idealClkSlew`: its
 /// `set_clock_transition`, else 0); over the limit, the violation is the larger excess.
+///
+/// The pin's vertex is `pinLoadVertex(in_pin)`: a bidirect pin's load side, any other pin's one
+/// vertex — an OUTPUT's too, for a cell with an arc from one output to another (a half adder's
+/// inverted carry to its sum).
 #[allow(clippy::too_many_arguments)]
 fn check_driver_arc_slew(g: &Graph<'_>, inst: &str, from: &str, role: Role, arc: &vyges_sta::liberty::Arc, load_cap: f32, limit: f32, clocks: &std::collections::HashSet<usize>, violation: &mut f32) {
     let Model::Gate(model) = &arc.model else { return };
     let pin = format!("{inst}/{from}");
-    let Some(v) = crate::timing::vertex_named(g, &pin, false) else { return };
+    let Some(v) = crate::timing::vertex_named(g, &pin, false).or_else(|| crate::timing::vertex_named(g, &pin, true)) else { return };
     let in_slew = if role == Role::RegClkToQ && clocks.contains(&v) { crate::timing::ideal_clk_slew(g, v, arc.from_rf, MAX) } else { g.slew[v][arc.from_rf][MAX] };
     let (_, arc_slew) = model.gate_delay(in_slew, load_cap);
     if arc_slew > limit {
@@ -173,6 +177,43 @@ mod tests {
         // Slew 0.1 ns per fF; a 0.5 ns limit ⇒ 5 fF.
         let cap = find_slew_load_cap(c, c, "Z", 0.5e-9, [0.0, 0.0], &mut Trace::default());
         assert!(cap <= 5e-15 && cap > 5e-15 * 0.99, "{cap}");
+    }
+
+    // Rule (checkDriverArcSlew reads `graph_->slew(graph_->pinLoadVertex(in_pin))`, and an output
+    // pin's load vertex is its one vertex): an arc from an output to an output is scored, from that
+    // output's slew. At 5 ns on CN the arc CN -> S gives 5 ns: 4 ns over a 1 ns limit.
+    #[test]
+    fn an_arc_from_an_output_is_scored_from_that_outputs_slew() {
+        use vyges_sta::netlist::{Conn, Net, Netlist, PortDir};
+        let text = r#"library (t) { time_unit : "1ns" ; capacitive_load_unit (1, ff) ;
+              lu_table_template (t) { variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ; index_1 ("0, 10") ; index_2 ("0, 10") ; }
+              cell (HA) { pin (A) { direction : input ; } pin (CN) { direction : output ; function : "!A" ;
+                timing () { related_pin : "A" ; timing_sense : negative_unate ;
+                  cell_rise (t) { values ("0, 0", "0, 0") ; } rise_transition (t) { values ("0, 0", "0, 0") ; }
+                  cell_fall (t) { values ("0, 0", "0, 0") ; } fall_transition (t) { values ("0, 0", "0, 0") ; } } }
+                pin (S) { direction : output ; function : "A" ;
+                timing () { related_pin : "CN" ; timing_sense : negative_unate ;
+                  cell_rise (t) { values ("0, 0", "0, 0") ; } rise_transition (t) { values ("0, 0", "10, 10") ; }
+                  cell_fall (t) { values ("0, 0", "0, 0") ; } fall_transition (t) { values ("0, 0", "10, 10") ; } } } } }"#;
+        let libs = vec![Library::read(&lparse(text).unwrap()).unwrap()];
+        let i = |p: &str| Conn::Inst(0, p.into());
+        let net = |n: &str, pins: Vec<Conn>| Net { name: n.into(), pins }.into();
+        let netlist = Netlist {
+            insts: vec![vyges_sta::netlist::inst("h", "HA")],
+            ports: vec![("a".into(), PortDir::Input), ("cn".into(), PortDir::Output), ("s".into(), PortDir::Output)],
+            nets: vec![net("a", vec![i("A"), Conn::Port(0)]), net("cn", vec![i("CN"), Conn::Port(1)]), net("s", vec![i("S"), Conn::Port(2)])],
+        };
+        let mut g = Graph::build(&libs, &netlist).unwrap();
+        let cn = crate::timing::vertex_named(&g, "h/CN", true).unwrap();
+        for at in g.slew[cn].iter_mut() {
+            at[MAX] = 5e-9;
+        }
+        let set = libs[0].cells["HA"].arc_sets.iter().find(|s| s.from == "CN").expect("CN -> S");
+        let mut violation = 0.0;
+        for arc in &set.arcs {
+            check_driver_arc_slew(&g, "h", &set.from, set.role, arc, 0.0, 1e-9, &Default::default(), &mut violation);
+        }
+        assert!((violation - 4e-9).abs() < 1e-15, "{violation}");
     }
 
     // Rule (findSlewLoadCap): no drive resistance ⇒ INF, no search.
