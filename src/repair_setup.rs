@@ -1271,7 +1271,7 @@ fn rebuffer_probe_of_net(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>],
         arcs,
         arc_scenes,
         drvr_port_cap: port_capacitance(link, port).unwrap_or(0.0),
-        drvr_resistance: drvr_pin_resistance(g, drvr, link, port),
+        drvr_resistance: drvr_pin_resistance(g, &ctx.libs.libs, drvr, link, port),
         fanout_limit,
         drvr_pin_max_slew,
         pin: g.vname(drvr),
@@ -1546,7 +1546,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
         }
     }
     FullProbe::Ready(
-        Box::new(rebuffer::Probe { nodes, root, arcs, arc_scenes, drvr_port_cap: port_capacitance(link, port).unwrap_or(0.0), drvr_resistance: drvr_pin_resistance(g, drvr, link, port), fanout_limit, drvr_pin_max_slew, pin: g.vname(drvr), warnings }),
+        Box::new(rebuffer::Probe { nodes, root, arcs, arc_scenes, drvr_port_cap: port_capacitance(link, port).unwrap_or(0.0), drvr_resistance: drvr_pin_resistance(g, &ctx.libs.libs, drvr, link, port), fanout_limit, drvr_pin_max_slew, pin: g.vname(drvr), warnings }),
         sta_slack,
     )
 }
@@ -2277,8 +2277,8 @@ fn upsize_cell(sizing: &Sizing<'_>, scene: usize, in_port: &str, in_rf: usize, c
 /// `Rebuffer::loadSlewSatisfactory` for the net's own driver port at the f11b4276 pin (OpenROAD
 /// #12109): `resizer_->driveResistance(pin_)` — the largest arc drive over the driver's searched
 /// fanin edges, else the port's.
-fn drvr_pin_resistance(g: &Graph<'_>, drvr: usize, link: &vyges_sta::liberty::Cell, port: &str) -> f32 {
-    vyges_sta::search::eval_drive_resistance(g, drvr).unwrap_or_else(|| link.drive_resistance(port))
+fn drvr_pin_resistance(g: &Graph<'_>, libs: &[vyges_sta::liberty::Library], drvr: usize, link: &vyges_sta::liberty::Cell, port: &str) -> f32 {
+    vyges_sta::search::eval_drive_resistance(g, libs, drvr).unwrap_or_else(|| link.drive_resistance(port))
 }
 
 /// `Resizer::replacementPreservesMaxCap`'s register-clock skip (upstream 21e78aafd40): a register
@@ -6415,7 +6415,7 @@ mod tests {
         let g = Graph::build(&libs, &netlist).unwrap();
         let q = (0..g.vertices.len()).find(|&x| g.vname(x) == "f1/Q").unwrap();
         let cell = &libs[0].cells["dffr"];
-        assert_eq!(drvr_pin_resistance(&g, q, cell, "Q"), (3.0 * 1e-9f32) / (2.0 * 1e-12f32));
+        assert_eq!(drvr_pin_resistance(&g, &libs, q, cell, "Q"), (3.0 * 1e-9f32) / (2.0 * 1e-12f32));
         assert_eq!(cell.drive_resistance("Q"), (7.0 * 1e-9f32) / (2.0 * 1e-12f32), "the port's, which no longer decides");
     }
 

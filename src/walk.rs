@@ -100,7 +100,7 @@ impl Walk<'_, '_> {
         let vx = &self.graph().vertices[self.drvr];
         match (vx.cell.as_deref(), vx.port()) {
             // The searched fanin arcs, else the LINK port's (`network_->libertyPort(pin)->driveResistance()`).
-            (Some(c), Some(p)) => vyges_sta::search::eval_drive_resistance(self.graph(), self.drvr).unwrap_or_else(|| self.sizing.libs.link_cell(c).map_or(0.0, |cell| cell.drive_resistance(p))),
+            (Some(c), Some(p)) => vyges_sta::search::eval_drive_resistance(self.graph(), &self.sizing.libs.libs, self.drvr).unwrap_or_else(|| self.sizing.libs.link_cell(c).map_or(0.0, |cell| cell.drive_resistance(p))),
             // A top-level port: its driving cell's `-pin` port's (the larger over rise / fall and
             // min / max, all one value here); none ⇒ 0.
             _ => match self.graph().sdc.input_drive.get(&self.graph().vname(self.drvr)) {
