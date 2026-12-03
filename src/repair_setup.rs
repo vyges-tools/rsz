@@ -1813,7 +1813,7 @@ impl Repair<'_, '_> {
             }
             let design = self.design.as_design();
             let old = imported_tree_buffers(design.netlist(), &|c| self.ctx.libs.link_cell(c), &design.net_info().pin_id, &|p| listed_net_of(design, p), &pin, &tree_loads);
-            let net = listed_net_of(design, &pin).map(|k| design.netlist().nets[k].name.clone()).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{pin}: no net")))?;
+            let net = listed_net_name(design, &pin).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{pin}: no net")))?;
             let mut count = 0i64;
             let mut inputs: HashMap<usize, String> = HashMap::new();
             let mut loads = Vec::new();
@@ -1855,6 +1855,11 @@ fn listed_net_of(design: &dyn Design, pin: &str) -> Option<usize> {
         Some((net, _)) => design.net_slot(&net),
         None => nl.nets.iter().position(|n| n.pins.iter().any(|c| nl.pin_name_is(c, pin))),
     }
+}
+
+/// [`listed_net_of`]'s name (`network->net(pin)`: read off the pin, per pin and not per design).
+fn listed_net_name(design: &dyn Design, pin: &str) -> Option<String> {
+    listed_net_of(design, pin).map(|k| design.netlist().nets[k].name.clone())
 }
 
 /// `collectImportedTreeBufferInstances`: from the driver's net, every buffer whose input is not a
@@ -3241,15 +3246,14 @@ impl HoldRepair<'_, '_> {
     /// driver's net, named `hold<n>`; the estimates; a resize to the target slew when its output
     /// fails `checkMaxSlewCap`. Returns the buffers and resizes made.
     fn make_hold_delay(&mut self, drvr: &str, loads: &[String], buffer: &str, loc: (i32, i32)) -> Result<(i64, i64), Stop> {
-        let info = self.design.net_info().clone();
+        let info = self.design.net_info();
         let mut set: Vec<String> = loads.iter().filter(|l| !self.design.pin_dont_touch(l)).cloned().collect();
         set.sort_by_key(|p| info.pin_id.get(p).copied().unwrap_or(u64::MAX));
         set.dedup();
         if set.is_empty() {
             return Ok((0, 0));
         }
-        let d = self.design.as_design();
-        let net = d.netlist().nets.iter().find(|n| n.pins.iter().any(|c| d.netlist().pin_name(c) == drvr)).map(|n| n.name.clone());
+        let net = listed_net_name(self.design.as_design(), drvr);
         let r = self.design.insert_buffer_before_loads(net.as_deref(), &set, buffer, loc, "hold", false, "ALWAYS").map_err(|_| Stop::error("RSZ-3009", format!("insert_buffer failed on drvr_pin '{drvr}'.")))?;
         // `insertBufferPostProcess`: the design area grows by the buffer.
         let a = self.design.master_area(buffer);
@@ -5344,7 +5348,7 @@ impl Repair<'_, '_> {
         if fanouts.is_empty() {
             return Ok(None);
         }
-        let info = self.design.net_info().clone();
+        let info = self.design.net_info();
         let moved = clone::select_moved_loads(&fanouts, &|i| info.dont_touch_insts.contains(i));
         if moved.is_empty() {
             return Ok(None);
@@ -5380,7 +5384,7 @@ impl Repair<'_, '_> {
             return Ok(None);
         }
         // chooseSplitLoads: a PinSet (pin-id order).
-        let info = self.design.net_info().clone();
+        let info = self.design.net_info();
         let mut loads: Vec<String> = fanouts[..fanouts.len() / 2].iter().filter(|f| !f.top_port).map(|f| f.pin.clone()).collect();
         loads.sort_by_key(|p| info.pin_id.get(p).copied().unwrap_or(u64::MAX));
         loads.dedup();
@@ -5388,7 +5392,7 @@ impl Repair<'_, '_> {
             return Ok(None);
         }
         let d = self.design.as_design();
-        let Some(net) = d.netlist().nets.iter().find(|n| n.pins.iter().any(|c| d.netlist().pin_name(c) == st.pin)).map(|n| n.name.clone()) else { return Ok(None) };
+        let Some(net) = listed_net_name(d, &st.pin) else { return Ok(None) };
         let loc = d.pin_location(&st.pin);
         let cell = self.ctx.lowest_buffer.to_string();
         // A candidate (its estimate always legal): the attempt, before its apply.
@@ -5454,7 +5458,7 @@ impl Repair<'_, '_> {
         }
         let chosen = chosen.map_err(|e| Stop::error("RSZ-REBUFFER", e))?;
         let Some(root) = chosen else { return Ok(0) };
-        let net = self.design.as_design().netlist().nets.iter().find(|n| n.pins.iter().any(|c| self.design.as_design().netlist().pin_name(c) == probe.pin)).map(|n| n.name.clone()).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{}: no net", probe.pin)))?;
+        let net = listed_net_name(self.design.as_design(), &probe.pin).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{}: no net", probe.pin)))?;
         let mut count = 0i64;
         let mut inputs: HashMap<usize, String> = HashMap::new();
         let mut loads = Vec::new();
@@ -5492,18 +5496,14 @@ impl Repair<'_, '_> {
                     return Ok(());
                 }
                 // A PinSet: pin-id order.
-                let id = |p: &String, info: &crate::timing::NetInfo| info.pin_id.get(p).copied().unwrap_or(u64::MAX);
-                let info = self.design.net_info().clone();
-                child.sort_by_key(|p| id(p, &info));
+                let info = self.design.net_info();
+                child.sort_by_key(|p| info.pin_id.get(p).copied().unwrap_or(u64::MAX));
                 let at = (nodes[n].x, nodes[n].y);
                 let rep = self.design.insert_buffer_before_loads(Some(net.as_str()), &child, &cell, at, base, true, "ALWAYS").map_err(|e| Stop::error("RSZ-INSERT", e))?;
                 *count += 1;
                 // the buffer's input is on the original net: its name now (renamed for a port load)
-                let nl = self.design.as_design().netlist();
-                if let Some(now) = nl.nets.iter().find(|x| x.pins.iter().any(|c| nl.pin_name(c) == rep.input)) {
-                    if now.name != *net {
-                        *net = now.name.clone();
-                    }
+                if let Some(now) = listed_net_name(self.design.as_design(), &rep.input) {
+                    *net = now;
                 }
                 self.debug("rebuffer", 3, format!("insert {} ({cell}) -> {} loads", rep.inst, child.len()));
                 for p in &child {

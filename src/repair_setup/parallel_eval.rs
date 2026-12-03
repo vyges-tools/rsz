@@ -21,7 +21,7 @@ use vyges_sta::liberty::MAX;
 use vyges_sta::fuzzy;
 
 use super::batch_selector::{BatchCandidate, BatchConflictReason, BatchSelection, BatchSelector};
-use super::{PathView, Repair, Stop};
+use super::{listed_net_name, PathView, Repair, Stop};
 use crate::sequential_timing::SequentialResult;
 use crate::delay_estimator::{ContextOptions, EstimatorContext, FaninSideLoadOptions, PathPin, Reader};
 use crate::repair_timing::{Effort, Move};
@@ -2075,7 +2075,7 @@ impl Repair<'_, '_> {
                 let Some((nodes, root)) = c.tree.clone() else { return Err(Stop::error("RSZ-REBUFFER", format!("{}: a RebufferMt candidate without its tree", target.driver_pin))) };
                 pe_event("buffer_tree_apply_requests", "", "", 1);
                 let d = self.design.as_design();
-                let Some(net) = d.netlist().nets.iter().find(|n| n.pins.iter().any(|p| d.netlist().pin_name(p) == target.driver_pin)).map(|n| n.name.clone()) else { return Ok(rejected) };
+                let Some(net) = listed_net_name(d, &target.driver_pin) else { return Ok(rejected) };
                 let (mut net, mut count, mut inputs, mut loads) = (net, 0i64, HashMap::new(), Vec::new());
                 self.export_buffer_tree(&nodes, root, &mut net, &mut loads, &mut count, &mut inputs, "rebuffer_mt")?;
                 if count <= 0 {
