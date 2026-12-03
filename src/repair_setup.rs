@@ -540,13 +540,26 @@ fn setup_ends(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[BTre
     crate::repair_timing::least_over_scenes(per_scene.iter().map(|e| e.as_slice()).collect()).map_err(timer_stop)
 }
 
+/// Vertex `v` of `from` in another scene's graph of the same design. The reference has ONE graph,
+/// its vertex holding every scene's paths: here each scene's graph is made from the same netlist,
+/// so the vertex has the same id. A graph that differs (its ids have moved) is asked by name, as
+/// the side (`is_driver`) of the pin. Never a walk over the vertices: this is read per driver.
+fn same_vertex(from: &Graph<'_>, g: &Graph<'_>, v: usize) -> Option<usize> {
+    let side = from.vertices[v].is_driver;
+    from.with_vname(v, |name| {
+        if g.vertices.get(v).is_some_and(|x| x.is_driver == side) && !g.is_free_vertex(v) && g.vname_is(v, name) {
+            return Some(v);
+        }
+        crate::timing::vertex_named(g, name, side)
+    })
+}
+
 /// `Sta::slack(vertex[, rf], min_max)` over every scene: the fuzzily least over each scene's
 /// paths, a later scene's after an earlier's. `v` is scene 0's vertex.
 fn slack_over_scenes(gs: &[Graph<'_>], ss: &[Search<'_, '_>], v: usize, mm: usize, rf: Option<usize>) -> f32 {
-    let vx = &gs[0].vertices[v];
     let mut slack = INF;
     for (k, (g, s)) in gs.iter().zip(ss).enumerate() {
-        let u = if k == 0 { Some(v) } else { (0..g.vertices.len()).position(|x| g.vname(x) == gs[0].vname(v) && g.vertices[x].is_driver == vx.is_driver) };
+        let u = if k == 0 { Some(v) } else { same_vertex(&gs[0], g, v) };
         let Some(u) = u else { continue };
         let x = s.slack_of(u, mm, rf);
         if fuzzy::less(x, slack) {
@@ -1591,7 +1604,7 @@ fn resize_slacks_on(r: &mut Repair<'_, '_>) -> Result<BTreeMap<String, f32>, Sto
             }
             let mut slack = INF;
             for (gk, sk) in gs.iter().zip(ss) {
-                let Some(u) = (0..gk.vertices.len()).position(|x| gk.vname(x) == g.vname(d) && gk.vertices[x].is_driver) else { continue };
+                let Some(u) = same_vertex(g, gk, d) else { continue };
                 for q in sk.paths[u].iter().filter(|q| q.tag.mm == MAX) {
                     let x = q.required - q.arrival;
                     if fuzzy::less(x, slack) {
@@ -6975,5 +6988,31 @@ mod tests {
         let delta = 1.4 * f32::EPSILON;
         assert!(cap + delta <= max_cap, "the old test: within");
         assert!(delta > max_cap_increase(cap, max_cap, max_cap - cap, true), "the headroom test: over");
+    }
+
+    /// Rule (`Graph::pinDrvrVertex`, one graph for every scene): a pin's vertex in another scene's
+    /// graph is that pin on the same side. Graphs of one netlist share their ids; one whose ids
+    /// have moved is asked by name, and gives what a pass over its vertices finds; a pin it does
+    /// not have is none, never the vertex that has the id now.
+    #[test]
+    fn a_vertex_is_found_in_another_scenes_graph_by_its_pin_and_side() {
+        use vyges_sta::liberty::{Cell, Direction, Library, Port};
+        let port = |name: &str, direction: Direction| Port { name: name.into(), direction, ..Default::default() };
+        let cell = Cell { name: "c".into(), ports: vec![port("A", Direction::Input), port("P", Direction::Bidirect), port("Y", Direction::Output)], ..Default::default() };
+        let libs = vec![Library { cells: [("c".to_string(), cell)].into_iter().collect(), ..Default::default() }];
+        let nl = |names: &[&str]| vyges_sta::netlist::Netlist { insts: names.iter().map(|n| vyges_sta::netlist::inst(*n, "c")).collect(), ports: Vec::new(), nets: Vec::new() };
+        let (a, same, moved) = (nl(&["u1", "u2"]), nl(&["u1", "u2"]), nl(&["u0", "u2"]));
+        let (a, same, moved) = (Graph::build(&libs, &a).unwrap(), Graph::build(&libs, &same).unwrap(), Graph::build(&libs, &moved).unwrap());
+        for v in 0..a.vertices.len() {
+            let pass = |g: &Graph<'_>| (0..g.vertices.len()).position(|x| g.vname(x) == a.vname(v) && g.vertices[x].is_driver == a.vertices[v].is_driver);
+            assert_eq!(same_vertex(&a, &same, v), Some(v), "{}", a.vname(v));
+            assert_eq!(same_vertex(&a, &moved, v), pass(&moved), "{}", a.vname(v));
+            assert_eq!(same_vertex(&a, &moved, v).is_none(), a.vname(v).starts_with("u1/"));
+        }
+        // ids that have moved: u2 alone is where u1 was
+        let short = nl(&["u2"]);
+        let short = Graph::build(&libs, &short).unwrap();
+        let found = (0..a.vertices.len()).filter(|&v| same_vertex(&a, &short, v).is_some_and(|u| u != v && short.vname(u) == a.vname(v))).count();
+        assert_eq!(found, 4, "u2's four vertices, at other ids");
     }
 }
