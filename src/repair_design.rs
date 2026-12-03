@@ -815,6 +815,13 @@ pub fn timer_graph<'n>(libs: &'n Libs, k: usize, netlist: &'n vyges_sta::netlist
     Ok(g)
 }
 
+/// [`timer_graph`] holding the netlist itself, so it outlives the caller's borrow of the design.
+pub(crate) fn timer_graph_shared<'n>(libs: &'n Libs, k: usize, netlist: Arc<Netlist>, sdc: &SdcEnv, master_pins: &HashMap<String, Vec<String>>) -> Result<Graph<'n>, Stop> {
+    let mut g = Graph::build_shared(libs.scene_slice(k), netlist, Some(master_pins)).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
+    g.sdc = sdc.clone();
+    Ok(g)
+}
+
 /// Scene `k`'s graph as repair_design times it: its clocks are ideal (a propagated clock is
 /// refused), so a register's clock-to-output arc reads the clock's own slew (`idealClkSlew`: its
 /// `set_clock_transition`, else 0), not its pin's — which a clock wire's parasitics (global-route
@@ -1149,7 +1156,7 @@ fn clock_touched(g: &Graph<'_>, events: &[String]) -> bool {
 /// again before they are read, and the two sides hold different stale ones by design — the edited
 /// graph the reference's (an equivalent swap keeps the edge and its delays, a new edge has 0), a
 /// fresh build whatever the timer stored under the edge's name.
-fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer) -> Option<String> {
+pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer) -> Option<String> {
     if let Some(why) = g.differs_from_build(f) {
         return Some(why);
     }

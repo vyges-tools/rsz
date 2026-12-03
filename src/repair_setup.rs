@@ -380,15 +380,36 @@ fn effort_delays(g: &Graph<'_>, s: &Search<'_, '_>, drvr: usize) -> Option<(f32,
 
 /// The timer's state across the repair: the reference's incremental timer, the database's edits
 /// replayed into it at each update — a value it does not recompute stays as it was.
-struct Timer {
+struct Timer<'n> {
     /// One per scene: every scene is timed on its own libraries and parasitics.
     inc: Vec<IncTimer>,
+    /// Each update leaves its graphs and searches to the next one ([`HeldTiming`]); on only while
+    /// the design holds its netlist's order ([`Timer::hold`]).
+    holding: bool,
+    held: Option<HeldTiming<'n>>,
     /// The decision trace's length when the update ran (for `VYGES_RSZ_INC_TRACE`).
     trace_at: usize,
 }
 
-impl Timer {
-    fn new(design: &mut dyn SetupDesign, scenes: usize, levels: Option<&BTreeMap<String, i32>>) -> Result<Timer, Stop> {
+/// The scenes' graphs, clock pins and searches as the last update left them, edited in place by the
+/// next: the reference has one graph and one search, which every edit's callback changes. Making
+/// them again cost the whole design per update.
+struct HeldTiming<'n> {
+    graphs: Vec<Graph<'n>>,
+    clocks: Vec<BTreeSet<usize>>,
+    searches: Vec<vyges_sta::search::HeldSearch>,
+}
+
+/// One update's graphs, brought on to the design as it is now, and what stands of the last one.
+struct Brought<'n> {
+    graphs: Vec<Graph<'n>>,
+    clocks: Vec<BTreeSet<usize>>,
+    /// Each scene's last search and what the edits since changed under it (none: made again).
+    searches: Vec<Option<(vyges_sta::search::HeldSearch, vyges_sta::graph::Edited)>>,
+}
+
+impl<'n> Timer<'n> {
+    fn new(design: &mut dyn SetupDesign, scenes: usize, levels: Option<&BTreeMap<String, i32>>) -> Result<Timer<'n>, Stop> {
         design.start_timer_edits().map_err(timer_stop)?;
         let mut inc = IncTimer::default();
         inc.trace_edits = true;
@@ -397,14 +418,39 @@ impl Timer {
         if let Some(l) = levels {
             inc.levels = l.iter().map(|(k, v)| (inc.intern(k), *v)).collect();
         }
-        Ok(Timer { inc: vec![inc; scenes], trace_at: 0 })
+        Ok(Timer { inc: vec![inc; scenes], holding: false, held: None, trace_at: 0 })
+    }
+
+    /// From here each update keeps its graphs and searches for the next, and the design its
+    /// netlist's order. `VYGES_RSZ_GRAPH_REBUILD` makes them again every time.
+    fn hold(&mut self, design: &mut dyn SetupDesign) -> Result<(), Stop> {
+        design.hold_netlist_order(true).map_err(|e| Stop::refused("RSZ-ORDER", e))?;
+        self.holding = std::env::var_os("VYGES_RSZ_GRAPH_REBUILD").is_none();
+        Ok(())
+    }
+
+    /// The held graphs let go, their slews and delays back by name; the netlist back in the
+    /// database's order.
+    fn unhold(&mut self, design: &mut dyn SetupDesign) -> Result<(), Stop> {
+        self.holding = false;
+        if let Some(h) = self.held.take() {
+            self.let_go(h.graphs)?;
+        }
+        design.hold_netlist_order(false).map_err(|e| Stop::refused("RSZ-ORDER", e))
+    }
+
+    fn let_go(&mut self, graphs: Vec<Graph<'n>>) -> Result<(), Stop> {
+        for (inc, mut g) in self.inc.iter_mut().zip(graphs) {
+            inc.release(&mut g).map_err(timer_stop)?;
+        }
+        Ok(())
     }
 }
 
 /// The timer over the design and timed: `updateParasitics` has run, so the parasitics are the
 /// estimator's current ones; `edits`, what the timer has not seen. `want`: the endpoints whose
 /// worst path the repair will read.
-fn snapshot(ctx: &Ctx<'_>, design: &dyn Design, want: &[String], timer: &mut Timer, edits: TimerEdits) -> Result<Snapshot, Stop> {
+fn snapshot<'n>(ctx: &Ctx<'n>, design: &dyn Design, want: &[String], timer: &mut Timer<'n>, edits: TimerEdits) -> Result<Snapshot, Stop> {
     timed_all(ctx, design, timer, edits, |gs, ss, cs| {
         // Each point's slack: the least over the scenes (`Sta::slack` over every path).
         let mut per_scene = Vec::with_capacity(gs.len());
@@ -513,30 +559,16 @@ fn slack_over_scenes(gs: &[Graph<'_>], ss: &[Search<'_, '_>], v: usize, mm: usiz
 /// The incremental timers brought up to date with the design (`edits` replayed, then delays,
 /// arrivals and requireds in full — the reference's `findRequireds`), every scene on its own
 /// libraries and parasitics; `read` run over the scenes' graphs, searches and clock pins.
-fn timed_all<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits: TimerEdits, read: impl FnOnce(&[Graph<'_>], &[Search<'_, '_>], &[BTreeSet<usize>]) -> Result<R, Stop>) -> Result<R, Stop> {
+fn timed_all<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edits: TimerEdits, read: impl FnOnce(&[Graph<'_>], &[Search<'_, '_>], &[BTreeSet<usize>]) -> Result<R, Stop>) -> Result<R, Stop> {
     timed_levels(ctx, design, timer, edits, &Levels::ALL, read)
 }
 
 /// The incremental timers brought up to date with the design's STRUCTURE only (`edits` replayed,
 /// `ensureLevelized`), no delay, arrival or required pass: `read` gets the scenes' graphs, their
 /// clock pins and the levels. The edits' invalidations stay pending for the next timed update.
-fn levelized<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits: TimerEdits, read: impl FnOnce(&[Graph<'_>], &[BTreeSet<usize>], &HashMap<vyges_sta::incr::Name, i32>) -> Result<R, Stop>) -> Result<R, Stop> {
-    let netlist = design.netlist();
-    let mut graphs = Vec::with_capacity(timer.inc.len());
-    let mut all_clocks = Vec::with_capacity(timer.inc.len());
-    for k in 0..timer.inc.len() {
-        let mut gk = crate::repair_design::timer_graph(ctx.libs, k, netlist, ctx.env, ctx.master_pins)?;
-        let ck = crate::timing::clock_pins(&gk, ctx.clock_sources);
-        if ctx.ideal_clock {
-            crate::timing::set_ideal_clock(&mut gk, ctx.ideal_sources);
-        }
-        if let Some(stale) = design.stale_out_arcs() {
-            gk.set_stale_out_arcs(stale);
-        }
-        inc_prepare(ctx, design, &mut gk, &mut timer.inc[k], &edits)?;
-        graphs.push(gk);
-        all_clocks.push(ck);
-    }
+fn levelized<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edits: TimerEdits, read: impl FnOnce(&[Graph<'_>], &[BTreeSet<usize>], &HashMap<vyges_sta::incr::Name, i32>) -> Result<R, Stop>) -> Result<R, Stop> {
+    // (called before the timer holds anything: nothing to keep for the next update)
+    let Brought { graphs, clocks: all_clocks, searches: _ } = brought_on(ctx, design, timer, &edits)?;
     for (inc, gk) in timer.inc.iter_mut().zip(&graphs) {
         inc.relevelize(gk).map_err(timer_stop)?;
     }
@@ -579,23 +611,8 @@ fn upto_level(u: &Upto, levels: &HashMap<vyges_sta::incr::Name, i32>) -> Option<
 /// [`timed_all`] with each pass limited as `lv` says — what the reference times between
 /// rebufferings: the delays and arrivals up to the deepest load of the tree it rewrote, the
 /// requireds down to the next driver; a value past a limit stays as the last pass left it.
-fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits: TimerEdits, lv: &Levels, read: impl FnOnce(&[Graph<'_>], &[Search<'_, '_>], &[BTreeSet<usize>]) -> Result<R, Stop>) -> Result<R, Stop> {
-    let netlist = design.netlist();
-    let mut graphs = Vec::with_capacity(timer.inc.len());
-    let mut all_clocks = Vec::with_capacity(timer.inc.len());
-    for k in 0..timer.inc.len() {
-        let mut gk = crate::repair_design::timer_graph(ctx.libs, k, netlist, ctx.env, ctx.master_pins)?;
-        let ck = crate::timing::clock_pins(&gk, ctx.clock_sources);
-        if ctx.ideal_clock {
-            crate::timing::set_ideal_clock(&mut gk, ctx.ideal_sources);
-        }
-        if let Some(stale) = design.stale_out_arcs() {
-            gk.set_stale_out_arcs(stale);
-        }
-        inc_prepare(ctx, design, &mut gk, &mut timer.inc[k], &edits)?;
-        graphs.push(gk);
-        all_clocks.push(ck);
-    }
+fn timed_levels<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edits: TimerEdits, lv: &Levels, read: impl FnOnce(&[Graph<'_>], &[Search<'_, '_>], &[BTreeSet<usize>]) -> Result<R, Stop>) -> Result<R, Stop> {
+    let Brought { mut graphs, clocks: all_clocks, searches: last } = brought_on(ctx, design, timer, &edits)?;
     // `findDelays()`: one queue over every scene (the reference's one graph).
     let pars: Vec<&HashMap<String, vyges_sta::graph::NetParasitics>> = (0..graphs.len()).map(|k| design.parasitics(k)).collect();
     // `ensureLevelized`: the levels the limits are read on
@@ -611,7 +628,7 @@ fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits:
     let g = &graphs[0];
     // A diagnostic: one pin's slews at every snapshot (`VYGES_RSZ_SNAP_PIN=pin:path`).
     if let Some((pin, path)) = std::env::var("VYGES_RSZ_SNAP_PIN").ok().as_deref().and_then(|s| s.split_once(':')).map(|(a, b)| (a.to_string(), b.to_string())) {
-        if let Some(v) = (0..g.vertices.len()).position(|x| g.vname(x) == pin) {
+        if let Some(v) = (0..g.vertices.len()).position(|x| !g.is_free_vertex(x) && g.vname(x) == pin) {
             use std::io::Write;
             let net = g.vertex_net[v].map(|n| g.netlist.nets[n].name.clone()).unwrap_or_default();
             let has_par = design.parasitics(0).contains_key(&net);
@@ -620,9 +637,42 @@ fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits:
             }
         }
     }
-    let mut searches: Vec<Search<'_, '_>> = graphs.iter().map(|gk| Search::in_graph_order(gk, ctx.ssdc)).collect();
-    for (inc, search) in timer.inc.iter_mut().zip(searches.iter_mut()) {
-        inc.import_paths(search);
+    if timer.holding && !timer.inc.iter().zip(&graphs).all(|(inc, gk)| inc.holds(gk)) {
+        // a name shared by two vertices has one value by name and two on a held graph; asked of
+        // every scene before any is held, so that none is left holding values alone
+        if graphs.iter().all(|gk| gk.index().len() == gk.live_vertices() && gk.stale_out_arcs.is_empty()) {
+            for (inc, gk) in timer.inc.iter_mut().zip(graphs.iter_mut()) {
+                inc.hold_timed(gk).map_err(timer_stop)?;
+                gk.hold_failed = true;
+                gk.record_edited();
+            }
+        } else {
+            edit_stat(|| "not held: a shared pin name or stale arcs".into());
+            timer.holding = false;
+        }
+    }
+    let g = &graphs[0];
+    let mut searches: Vec<Search<'_, '_>> = Vec::with_capacity(graphs.len());
+    for ((inc, gk), last) in timer.inc.iter().zip(&graphs).zip(last) {
+        let resumed = last.and_then(|(s, edited)| match s.resume(gk, ctx.ssdc, &edited) {
+            Ok(mut s) => {
+                inc.import_paths_of(&mut s, edited.vertices.iter().copied());
+                Some(s)
+            }
+            Err(why) => {
+                edit_stat(|| format!("search|made again|{why}"));
+                None
+            }
+        });
+        searches.push(resumed.unwrap_or_else(|| {
+            let mut s = Search::in_graph_order(gk, ctx.ssdc);
+            inc.import_paths(&mut s);
+            s
+        }));
+    }
+    let checking = timer.held_check();
+    if checking {
+        check_searches(ctx, design, timer, &searches, "before the passes")?;
     }
     // One queue over every scene for arrivals, then for requireds (a vertex's tag group holds
     // every scene's paths).
@@ -631,6 +681,9 @@ fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits:
     }
     if let Some(to) = upto_level(&lv.requireds, &timer.inc[0].levels) {
         vyges_sta::incr::find_requireds_scenes(&mut timer.inc, &mut searches, to).map_err(timer_stop)?;
+    }
+    if checking {
+        check_searches(ctx, design, timer, &searches, "after the passes")?;
     }
     inc_trace(&timer.inc[0], timer.trace_at);
     let search = &searches[0];
@@ -642,7 +695,7 @@ fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits:
         let full = std::env::var_os("VYGES_RSZ_SLACKS_FULL").is_some();
         let mut s = String::new();
         for (v, vx) in g.vertices.iter().enumerate() {
-            if vx.lib.is_none() && !full {
+            if g.is_free_vertex(v) || (vx.lib.is_none() && !full) {
                 continue;
             }
             let slack = |rf: usize| {
@@ -667,7 +720,145 @@ fn timed_levels<R>(ctx: &Ctx<'_>, design: &dyn Design, timer: &mut Timer, edits:
         }
         let _ = std::fs::write(path, s);
     }
-    read(&graphs, &searches, &all_clocks)
+    let out = read(&graphs, &searches, &all_clocks)?;
+    if timer.holding {
+        let searches = searches.into_iter().map(Search::hold).collect();
+        timer.held = Some(HeldTiming { graphs, clocks: all_clocks, searches });
+    }
+    Ok(out)
+}
+
+/// `VYGES_RSZ_EDIT_STATS`: how each update's graphs and searches were brought on.
+fn edit_stat(line: impl FnOnce() -> String) {
+    if std::env::var_os("VYGES_RSZ_EDIT_STATS").is_some() {
+        eprintln!("VYGEDIT|setup|{}", line());
+    }
+}
+
+/// The scenes' graphs on the design as it is now, with `edits` taken by the timers and the timers'
+/// slews and delays in the graphs: the held graphs edited in place, else made again.
+fn brought_on<'n>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edits: &TimerEdits) -> Result<Brought<'n>, Stop> {
+    let started = std::time::Instant::now();
+    let mut how = "built";
+    let held = match timer.held.take() {
+        None => None,
+        Some(h) => match edit_held(ctx, design, h, edits) {
+            Ok(b) => {
+                how = "in_place";
+                Some(b)
+            }
+            // the values the graphs held, back by name before they go
+            Err((graphs, why)) => {
+                edit_stat(|| format!("fallback|{why}"));
+                how = "fallback";
+                timer.let_go(graphs)?;
+                None
+            }
+        },
+    };
+    let mut b = match held {
+        Some(b) => b,
+        None => built(ctx, design, timer.inc.len())?,
+    };
+    for (gk, inc) in b.graphs.iter_mut().zip(timer.inc.iter_mut()) {
+        inc_prepare(ctx, design, gk, inc, edits)?;
+    }
+    edit_stat(|| format!("call|{how}|{}|{:.3}ms", edits.events.len(), started.elapsed().as_secs_f64() * 1e3));
+    if how == "in_place" && timer.held_check() {
+        check_graphs(ctx, design, timer, &mut b.graphs)?;
+    }
+    Ok(b)
+}
+
+/// Every scene's graph and clock pins made from the design's netlist.
+fn built<'n>(ctx: &Ctx<'n>, design: &dyn Design, scenes: usize) -> Result<Brought<'n>, Stop> {
+    let netlist = design.netlist_shared();
+    let mut b = Brought { graphs: Vec::with_capacity(scenes), clocks: Vec::with_capacity(scenes), searches: Vec::with_capacity(scenes) };
+    for k in 0..scenes {
+        let mut gk = crate::repair_design::timer_graph_shared(ctx.libs, k, netlist.clone(), ctx.env, ctx.master_pins)?;
+        b.clocks.push(clock_sets(ctx, &mut gk));
+        if let Some(stale) = design.stale_out_arcs() {
+            gk.set_stale_out_arcs(stale);
+        }
+        b.graphs.push(gk);
+        b.searches.push(None);
+    }
+    Ok(b)
+}
+
+/// The graph's clock pins, and its ideal ones set on it.
+fn clock_sets(ctx: &Ctx<'_>, g: &mut Graph<'_>) -> BTreeSet<usize> {
+    if ctx.ideal_clock {
+        crate::timing::set_ideal_clock(g, ctx.ideal_sources);
+    }
+    crate::timing::clock_pins(g, ctx.clock_sources)
+}
+
+/// The held graphs with `edits` made on them in place. Each scene's clock pins stand unless an edit
+/// touched one of them (an edge into or out of the clock network names a pin already in it). `Err`:
+/// the graphs handed back to have their values read by name, and why they cannot be edited.
+#[allow(clippy::type_complexity)]
+fn edit_held<'n>(ctx: &Ctx<'n>, design: &dyn Design, held: HeldTiming<'n>, edits: &TimerEdits) -> Result<Brought<'n>, (Vec<Graph<'n>>, String)> {
+    let HeldTiming { mut graphs, mut clocks, searches } = held;
+    let Some(slots) = &edits.slots else { return Err((graphs, "the netlist's slots were not kept".into())) };
+    if design.stale_out_arcs().is_some_and(|s| !s.is_empty()) {
+        return Err((graphs, "an equivalent cell's stale arcs".into()));
+    }
+    for k in 0..graphs.len() {
+        if let Err(why) = graphs[k].apply_edits_held(&edits.events, design.netlist(), slots, Some(ctx.master_pins)) {
+            return Err((graphs, why.to_string()));
+        }
+    }
+    let mut last = Vec::with_capacity(graphs.len());
+    for ((g, ck), s) in graphs.iter_mut().zip(clocks.iter_mut()).zip(searches) {
+        let edited = g.take_edited();
+        if edited.swapped || edited.vertices.iter().any(|v| ck.contains(v) || g.ideal_clock.contains(v)) {
+            *ck = clock_sets(ctx, g);
+            edit_stat(|| "clock pins walked again".into());
+        }
+        last.push(Some((s, edited)));
+    }
+    Ok(Brought { graphs, clocks, searches: last })
+}
+
+impl Timer<'_> {
+    /// `VYGES_STA_CHECK_EDIT`: each held graph and search is compared with ones made again.
+    fn held_check(&self) -> bool {
+        self.holding && std::env::var_os("VYGES_STA_CHECK_EDIT").is_some()
+    }
+
+    /// A copy of scene `k`'s timer with its values by name, read from the graph that holds them.
+    fn by_name(&self, k: usize, g: &Graph<'_>) -> IncTimer {
+        self.inc[k].copied_out(g)
+    }
+}
+
+/// Each graph edited in place against one made again from the netlist.
+fn check_graphs(ctx: &Ctx<'_>, design: &dyn Design, timer: &Timer<'_>, graphs: &mut [Graph<'_>]) -> Result<(), Stop> {
+    let mut fresh = built(ctx, design, graphs.len())?;
+    for (k, (g, f)) in graphs.iter().zip(fresh.graphs.iter_mut()).enumerate() {
+        let inc = timer.by_name(k, g);
+        inc.import(f);
+        if let Some(why) = crate::repair_design::edited_differs(g, f, &inc) {
+            return Err(Stop::refused("RSZ-EDIT", format!("scene {k}: the graph edited in place differs: {why}")));
+        }
+    }
+    Ok(())
+}
+
+/// Each search against one made again over a new graph and given the stored paths.
+fn check_searches(ctx: &Ctx<'_>, design: &dyn Design, timer: &Timer<'_>, searches: &[Search<'_, '_>], when: &str) -> Result<(), Stop> {
+    let mut fresh = built(ctx, design, searches.len())?;
+    for (k, (s, f)) in searches.iter().zip(fresh.graphs.iter_mut()).enumerate() {
+        let inc = timer.by_name(k, s.graph);
+        inc.import(f);
+        let mut again = Search::in_graph_order(f, ctx.ssdc);
+        inc.import_paths(&mut again);
+        if let Some(why) = s.differs_from_fresh(&again) {
+            return Err(Stop::refused("RSZ-EDIT", format!("scene {k}, {when}: the held search differs: {why}")));
+        }
+    }
+    Ok(())
 }
 
 /// The edits replayed into one scene's incremental timer (`dbStaCbk`), the estimator's
@@ -682,7 +873,7 @@ fn inc_prepare(ctx: &Ctx<'_>, design: &dyn Design, g: &mut Graph<'_>, inc: &mut 
     let netlist = design.netlist();
     let index = g.pin_index();
     for net in &edits.updated_nets {
-        let Some(n) = netlist.nets.iter().find(|n| &n.name == net) else { continue };
+        let Some(n) = design.net_slot(net).map(|k| &netlist.nets[k]) else { continue };
         let pins: Vec<String> = n.pins.iter().map(|c| netlist.pin_name(c)).collect();
         let skip = pins.iter().filter_map(|p| index.get(p)).any(|&v| g.vertices[v].is_driver && g.ideal_clock.contains(&v));
         if skip {
@@ -1084,8 +1275,13 @@ enum FullProbe {
 /// `Rebuffer::importBufferTree`: the driver's buffered net, each load that is the input of a
 /// removable logic buffer (not a port buffer, `canRemoveBuffer(inst, true)`) replaced by that
 /// buffer and the tree imported behind it. Nodes appended to `nodes`; the root's index.
-#[allow(clippy::too_many_arguments)]
-fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, index: &HashMap<(&str, bool), usize>, design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr: usize, nodes: &mut Vec<rebuffer::Node>, failed: &mut Option<String>) -> Option<usize> {
+/// The pin's vertex on that side (a bidirect pin has two), by the graph's own name index.
+fn vertex_at(g: &Graph<'_>, pin: &str, driver: bool) -> Option<usize> {
+    let &v = g.index().get(pin)?;
+    g.vertices_named(v).find(|&u| g.vertices[u].is_driver == driver)
+}
+
+fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr: usize, nodes: &mut Vec<rebuffer::Node>, failed: &mut Option<String>) -> Option<usize> {
     let net = g.vertex_net[drvr]?;
     let net_name = &g.netlist.nets[net].name;
     let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
@@ -1102,7 +1298,7 @@ fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, index: &HashMap<(&str, bool)
     }
     for k in base..base + bn.nodes.len() {
         let rebuffer::Kind::Load { pin } = nodes[k].kind.clone() else { continue };
-        let Some(&v) = index.get(&(pin.as_str(), false)) else { continue };
+        let Some(v) = vertex_at(g, &pin, false) else { continue };
         let lv = &g.vertices[v];
         let (Some(cell_name), Some(port)) = (lv.cell.as_deref(), lv.port()) else { continue };
         // `!cell->isBuffer()`: an inverter has buffer ports too, and stays a load
@@ -1114,13 +1310,13 @@ fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, index: &HashMap<(&str, bool)
         let Some((inst, _)) = pin.rsplit_once('/') else { continue };
         let vyges_sta::netlist::Conn::Inst(inst_index, _) = lv.conn.clone() else { continue };
         // the buffer's own nets: its input's and its output's (a buffer has no other signal pin)
-        let own = [g.vertex_net[v], index.get(&(format!("{inst}/{}", out_port.name).as_str(), true)).and_then(|&o| g.vertex_net[o])];
+        let out = vertex_at(g, &format!("{inst}/{}", out_port.name), true);
+        let own = [g.vertex_net[v], out.and_then(|o| g.vertex_net[o])];
         if !ctx.sizing.masters.get(cell_name).is_some_and(|m| m.logic_std) || is_port_buffer_on(&g.netlist, inst_index, own.iter().flatten().copied()) || !removable(inst, &in_port.name, &out_port.name) {
             continue;
         }
-        let out_pin = format!("{inst}/{}", out_port.name);
-        let Some(&bd) = index.get(&(out_pin.as_str(), true)) else { continue };
-        match import_buffer_tree(ctx, g, index, design, removable, bd, nodes, failed) {
+        let Some(bd) = out else { continue };
+        match import_buffer_tree(ctx, g, design, removable, bd, nodes, failed) {
             Some(inner) => {
                 let nd = &mut nodes[k];
                 nd.kind = rebuffer::Kind::Buffer { cell: cell_name.to_string(), r: inner };
@@ -1228,7 +1424,7 @@ fn annotate_import_slacks(gs: &[Graph<'_>], ss: &[Search<'_, '_>], nodes: &mut [
             let mut req: Option<(usize, usize, vyges_sta::search::Path)> = None;
             let mut min_slack = INF;
             for (k, (g, search)) in gs.iter().zip(ss).enumerate() {
-                let Some(v) = (0..g.vertices.len()).position(|x| g.vname(x) == pin && !g.vertices[x].is_driver) else { continue };
+                let Some(v) = vertex_at(g, &pin, false) else { continue };
                 for p in search.paths[v].iter().filter(|p| p.tag.mm == MAX) {
                     let s = p.required - p.arrival;
                     if fuzzy::less(s, min_slack) {
@@ -1277,15 +1473,12 @@ fn annotate_import_slacks(gs: &[Graph<'_>], ss: &[Search<'_, '_>], nodes: &mut [
 #[allow(clippy::too_many_arguments)]
 fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTreeSet<usize>], design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr_name: &str) -> FullProbe {
     let g = &gs[0];
-    let ideal: BTreeSet<usize> = gs[0].ideal_clock.iter().copied().collect();
-    let names: Vec<String> = (0..g.vertices.len()).map(|v| g.vname(v)).collect();
-    let index: HashMap<(&str, bool), usize> = g.vertices.iter().enumerate().map(|(i, v)| ((names[i].as_str(), v.is_driver), i)).collect();
-    let Some(&drvr) = index.get(&(drvr_name, true)) else { return FullProbe::Skip };
+    let Some(drvr) = vertex_at(g, drvr_name, true) else { return FullProbe::Skip };
     let vx = &g.vertices[drvr];
     let (Some(cell_name), Some(port)) = (vx.cell.as_deref(), vx.port()) else { return FullProbe::Skip };
     let Some(cell) = vx.lib.and_then(|l| g.libs[l].cells.get(cell_name)) else { return FullProbe::Skip };
     let link = ctx.libs.link_cell(cell_name).unwrap_or(cell);
-    let (_, max_fanout, _) = crate::timing::check_fanout(g, design.net_info(), drvr, ctx.limits, &ideal);
+    let (_, max_fanout, _) = crate::timing::check_fanout(g, design.net_info(), drvr, ctx.limits, &g.ideal_clock);
     let fanout_limit = if max_fanout > 0.0 { max_fanout } else { INF };
     let lib = ctx.libs.scene_library(0, cell_name).unwrap_or(&g.libs[vx.lib.expect("an instance pin")]);
     let p = ctx.libs.scene_cell(0, cell_name).unwrap_or(link).port(port);
@@ -1293,7 +1486,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
     let drvr_pin_max_slew = if exists { (f64::from(max_slew) * (1.0 - 20.0 / 100.0)) as f32 } else { INF };
     let mut nodes = Vec::new();
     let mut failed = None;
-    let Some(root) = import_buffer_tree(ctx, g, &index, design, removable, drvr, &mut nodes, &mut failed) else {
+    let Some(root) = import_buffer_tree(ctx, g, design, removable, drvr, &mut nodes, &mut failed) else {
         let fanout = g.out_edges[drvr].iter().any(|&e| matches!(g.edges[e].kind, EdgeKind::Wire));
         return FullProbe::NoTree { fanout, fanout_limit, drvr_pin_max_slew };
     };
@@ -1326,7 +1519,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
     // the timer's slack at the driver: its worst max path over every scene
     let mut sta_slack = INF;
     for (gk, sk) in gs.iter().zip(ss) {
-        let Some(u) = (0..gk.vertices.len()).position(|x| gk.vname(x) == g.vname(drvr) && gk.vertices[x].is_driver) else { continue };
+        let Some(u) = vertex_at(gk, drvr_name, true) else { continue };
         for q in sk.paths[u].iter().filter(|q| q.tag.mm == MAX) {
             let x = q.required - q.arrival;
             if fuzzy::less(x, sta_slack) {
@@ -1505,6 +1698,15 @@ impl Repair<'_, '_> {
     }
 
     fn fully_rebuffer(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
+        let done = self.fully_rebuffer_held(user_pin);
+        if done.is_err() {
+            // the design goes back in the database's order on a stop too; the stop is what is reported
+            let _ = self.timer.unhold(self.design);
+        }
+        done
+    }
+
+    fn fully_rebuffer_held(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
         let rctx = self.ctx.rebuffer.ok_or_else(|| Stop::refused("RSZ-ABSENT", "fully_rebuffer without characterized buffers".into()))?;
         let mut pins = self.fully_rebuffer_drivers()?;
         pins.reverse();
@@ -1520,6 +1722,8 @@ impl Repair<'_, '_> {
             interval = interval / 10 * 10;
         }
         let (mut removed, mut inserted) = (0i64, 0i64);
+        // one graph and one search per scene from here, edited as the design is
+        self.timer.hold(self.design)?;
         // `sta_->findRequireds()`: the whole timer, once, before the drivers
         let edits = self.design.take_timer_edits();
         timed_all(self.ctx, self.design.as_design(), &mut self.timer, edits, |_, _, _| Ok(()))?;
@@ -1602,8 +1806,9 @@ impl Repair<'_, '_> {
                     }
                 }
             }
-            let old = imported_tree_buffers(self.design.as_design().netlist(), &|c| self.ctx.libs.link_cell(c), &self.design.net_info().pin_id, &pin, &tree_loads);
-            let net = self.design.as_design().netlist().nets.iter().find(|n| n.pins.iter().any(|c| self.design.as_design().netlist().pin_name(c) == pin)).map(|n| n.name.clone()).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{pin}: no net")))?;
+            let design = self.design.as_design();
+            let old = imported_tree_buffers(design.netlist(), &|c| self.ctx.libs.link_cell(c), &design.net_info().pin_id, &|p| listed_net_of(design, p), &pin, &tree_loads);
+            let net = listed_net_of(design, &pin).map(|k| design.netlist().nets[k].name.clone()).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{pin}: no net")))?;
             let mut count = 0i64;
             let mut inputs: HashMap<usize, String> = HashMap::new();
             let mut loads = Vec::new();
@@ -1628,6 +1833,7 @@ impl Repair<'_, '_> {
             let after = Levels { delays: upto.clone(), arrivals: upto, requireds: Upto::Skip };
             timed_levels(self.ctx, self.design.as_design(), &mut self.timer, edits, &after, |_, _, _| Ok(()))?;
         }
+        self.timer.unhold(self.design)?;
         self.fr_progress(n, false, true, 0, interval, initial_area, removed, inserted);
         self.debug("rebuffer", 1, "Time spent".into());
         self.debug("rebuffer", 1, "----------".into());
@@ -1637,14 +1843,23 @@ impl Repair<'_, '_> {
     }
 }
 
+/// The slot of the net a pin is on, where the netlist lists it: by the design's own lookups, or by a
+/// pass over the nets for a design that has none.
+fn listed_net_of(design: &dyn Design, pin: &str) -> Option<usize> {
+    let nl = design.netlist();
+    match design.pin_net(pin) {
+        Some((net, _)) => design.net_slot(&net),
+        None => nl.nets.iter().position(|n| n.pins.iter().any(|c| nl.pin_name_is(c, pin))),
+    }
+}
+
 /// `collectImportedTreeBufferInstances`: from the driver's net, every buffer whose input is not a
 /// load of the unbuffered tree, then the nets behind it (a stack); `(instance, input, output)`.
-fn imported_tree_buffers<'a>(nl: &vyges_sta::netlist::Netlist, link: &dyn Fn(&str) -> Option<&'a vyges_sta::liberty::Cell>, pin_id: &HashMap<String, u64>, drvr_pin: &str, tree_loads: &BTreeSet<String>) -> Vec<(String, String, String)> {
-    let net_of = |pin: &str| nl.nets.iter().find(|n| n.pins.iter().any(|c| nl.pin_name(c) == pin)).map(|n| n.name.clone());
+fn imported_tree_buffers<'a>(nl: &vyges_sta::netlist::Netlist, link: &dyn Fn(&str) -> Option<&'a vyges_sta::liberty::Cell>, pin_id: &HashMap<String, u64>, net_of: &dyn Fn(&str) -> Option<usize>, drvr_pin: &str, tree_loads: &BTreeSet<String>) -> Vec<(String, String, String)> {
     let mut insts: Vec<(String, String, String)> = Vec::new();
-    let mut queue: Vec<String> = net_of(drvr_pin).into_iter().collect();
+    let mut queue: Vec<usize> = net_of(drvr_pin).into_iter().collect();
     while let Some(net) = queue.pop() {
-        let Some(nn) = nl.nets.iter().find(|n| n.name == net) else { continue };
+        let nn = &nl.nets[net];
         // `connectedPinIterator(net)`: a PinSet, in pin id order (ITerm id × 2, BTerm id × 2 + 1)
         // — not the net's terminal list (odb reuses freed slots: neither creation nor name order)
         let mut pins: Vec<&vyges_sta::netlist::Conn> = nn.pins.iter().collect();
@@ -2355,7 +2570,7 @@ struct Repair<'c, 'd> {
     phase: String,
     sequence: Vec<Move>,
     /// The timer's state across the repair ([`snapshot`]).
-    timer: Timer,
+    timer: Timer<'c>,
     committer: Committer,
     out: Outcome,
     initial_design_area: f64,
@@ -2529,7 +2744,7 @@ struct HoldRepair<'c, 'd> {
     hctx: &'c crate::repair_hold::HoldCtx<'c>,
     ha: &'c crate::repair_hold::HoldArgs,
     design: &'d mut dyn SetupDesign,
-    timer: Timer,
+    timer: Timer<'c>,
     out: crate::repair_hold::HoldOutcome,
     /// `inserted_buffer_count_`, `resize_count_`.
     inserted: i64,
@@ -6407,7 +6622,8 @@ mod tests {
         };
         let link = |c: &str| lib.cells.get(c);
         let loads: BTreeSet<String> = ["b3/A".to_string()].into_iter().collect();
-        let got: Vec<String> = imported_tree_buffers(&nl, &link, &HashMap::new(), "d/ZN", &loads).into_iter().map(|x| x.0).collect();
+        let net_of = |p: &str| nl.nets.iter().position(|n| n.pins.iter().any(|c| nl.pin_name_is(c, p)));
+        let got: Vec<String> = imported_tree_buffers(&nl, &link, &HashMap::new(), &net_of, "d/ZN", &loads).into_iter().map(|x| x.0).collect();
         assert_eq!(got, vec!["b1", "b2"]);
     }
 
@@ -6428,7 +6644,8 @@ mod tests {
         };
         let link = |c: &str| lib.cells.get(c);
         let ids: HashMap<String, u64> = [("d/X", 2), ("b1/A", 6), ("b2/A", 10)].into_iter().map(|(p, i)| (p.to_string(), i)).collect();
-        let got: Vec<String> = imported_tree_buffers(&nl, &link, &ids, "d/X", &BTreeSet::new()).into_iter().map(|x| x.0).collect();
+        let net_of = |p: &str| nl.nets.iter().position(|n| n.pins.iter().any(|c| nl.pin_name_is(c, p)));
+        let got: Vec<String> = imported_tree_buffers(&nl, &link, &ids, &net_of, "d/X", &BTreeSet::new()).into_iter().map(|x| x.0).collect();
         assert_eq!(got, vec!["b1", "b2"]);
     }
 

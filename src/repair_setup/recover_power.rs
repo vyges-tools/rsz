@@ -59,7 +59,7 @@ struct Recovery<'c, 'd> {
     ctx: &'c Ctx<'c>,
     pa: &'c PowerArgs,
     design: &'d mut dyn SetupDesign,
-    timer: Timer,
+    timer: Timer<'c>,
     /// The timer over the design as it is now.
     timing: Snapshot,
     out: PowerOutcome,
