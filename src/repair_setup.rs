@@ -429,18 +429,20 @@ impl<'n> Timer<'n> {
         Ok(())
     }
 
-    /// The held graphs let go, their slews and delays back by name; the netlist back in the
-    /// database's order.
-    fn unhold(&mut self, design: &mut dyn SetupDesign) -> Result<(), Stop> {
+    /// The timer's last update was read: the held graphs and searches are dropped with every value
+    /// in them (nothing reads the timer after but its levels, which it keeps itself), and the
+    /// netlist goes back in the database's order.
+    fn finish(&mut self, design: &mut dyn SetupDesign) -> Result<(), Stop> {
         self.holding = false;
-        if let Some(h) = self.held.take() {
-            self.let_go(h.graphs)?;
-        }
+        self.held = None;
         design.hold_netlist_order(false).map_err(|e| Stop::refused("RSZ-ORDER", e))
     }
 
-    fn let_go(&mut self, graphs: Vec<Graph<'n>>) -> Result<(), Stop> {
-        for (inc, mut g) in self.inc.iter_mut().zip(graphs) {
+    /// The held graphs and searches let go for ones made again: their values back by name.
+    fn let_go(&mut self, graphs: Vec<Graph<'n>>, searches: Vec<vyges_sta::search::HeldSearch>) -> Result<(), Stop> {
+        for ((inc, mut g), s) in self.inc.iter_mut().zip(graphs).zip(searches) {
+            let edited = g.take_edited();
+            inc.release_paths(&s, &g, &edited);
             inc.release(&mut g).map_err(timer_stop)?;
         }
         Ok(())
@@ -666,24 +668,33 @@ fn timed_levels<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>
     }
     let g = &graphs[0];
     let mut searches: Vec<Search<'_, '_>> = Vec::with_capacity(graphs.len());
-    for ((inc, gk), last) in timer.inc.iter().zip(&graphs).zip(last) {
+    let checking = timer.held_check();
+    for ((inc, gk), last) in timer.inc.iter_mut().zip(&graphs).zip(last) {
         let resumed = last.and_then(|(s, edited)| match s.resume(gk, ctx.ssdc, &edited) {
             Ok(mut s) => {
                 inc.import_paths_of(&mut s, edited.vertices.iter().copied());
                 Some(s)
             }
-            Err(why) => {
+            Err((s, why)) => {
                 edit_stat(|| format!("search|made again|{why}"));
+                inc.release_paths(&s, gk, &edited);
                 None
             }
         });
-        searches.push(resumed.unwrap_or_else(|| {
-            let mut s = Search::in_graph_order(gk, ctx.ssdc);
-            inc.import_paths(&mut s);
-            s
-        }));
+        let mut search = match resumed {
+            Some(s) => s,
+            None => {
+                let mut s = Search::in_graph_order(gk, ctx.ssdc);
+                inc.import_paths(&mut s);
+                s
+            }
+        };
+        // the one copy of the paths is the search's, as the reference's is its vertices'
+        if timer.holding && !inc.hold_paths(&mut search, checking) {
+            edit_stat(|| "paths kept by name: a stored link is gone".into());
+        }
+        searches.push(search);
     }
-    let checking = timer.held_check();
     if checking {
         check_searches(ctx, design, timer, &searches, "before the passes")?;
     }
@@ -761,10 +772,10 @@ fn brought_on<'n>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edi
                 Some(b)
             }
             // the values the graphs held, back by name before they go
-            Err((graphs, why)) => {
+            Err((graphs, searches, why)) => {
                 edit_stat(|| format!("fallback|{why}"));
                 how = "fallback";
-                timer.let_go(graphs)?;
+                timer.let_go(graphs, searches)?;
                 None
             }
         },
@@ -809,17 +820,18 @@ fn clock_sets(ctx: &Ctx<'_>, g: &mut Graph<'_>) -> BTreeSet<usize> {
 
 /// The held graphs with `edits` made on them in place. Each scene's clock pins stand unless an edit
 /// touched one of them (an edge into or out of the clock network names a pin already in it). `Err`:
-/// the graphs handed back to have their values read by name, and why they cannot be edited.
+/// the graphs and searches handed back to have their values read by name, and why they cannot be
+/// edited.
 #[allow(clippy::type_complexity)]
-fn edit_held<'n>(ctx: &Ctx<'n>, design: &dyn Design, held: HeldTiming<'n>, edits: &TimerEdits) -> Result<Brought<'n>, (Vec<Graph<'n>>, String)> {
+fn edit_held<'n>(ctx: &Ctx<'n>, design: &dyn Design, held: HeldTiming<'n>, edits: &TimerEdits) -> Result<Brought<'n>, (Vec<Graph<'n>>, Vec<vyges_sta::search::HeldSearch>, String)> {
     let HeldTiming { mut graphs, mut clocks, searches } = held;
-    let Some(slots) = &edits.slots else { return Err((graphs, "the netlist's slots were not kept".into())) };
+    let Some(slots) = &edits.slots else { return Err((graphs, searches, "the netlist's slots were not kept".into())) };
     if design.stale_out_arcs().is_some_and(|s| !s.is_empty()) {
-        return Err((graphs, "an equivalent cell's stale arcs".into()));
+        return Err((graphs, searches, "an equivalent cell's stale arcs".into()));
     }
     for k in 0..graphs.len() {
         if let Err(why) = graphs[k].apply_edits_held(&edits.events, design.netlist(), slots, Some(ctx.master_pins)) {
-            return Err((graphs, why.to_string()));
+            return Err((graphs, searches, why.to_string()));
         }
     }
     let mut last = Vec::with_capacity(graphs.len());
@@ -1553,7 +1565,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
 /// progress table.
 pub fn fully_rebuffer(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args, user_pin: Option<&str>) -> Result<Outcome, Stop> {
     let mut r = Repair::new(ctx, design, args)?;
-    r.fully_rebuffer(user_pin)?;
+    r.fully_rebuffer(user_pin, |_| Ok(()))?;
     r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     Ok(r.out)
 }
@@ -1576,8 +1588,7 @@ pub fn resize_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) -
 /// state, not a fresh timing: the two can differ in the last bit).
 pub fn fully_rebuffer_with_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args, user_pin: Option<&str>) -> Result<(Outcome, BTreeMap<String, f32>), Stop> {
     let mut r = Repair::new(ctx, design, args)?;
-    r.fully_rebuffer(user_pin)?;
-    let slacks = resize_slacks_on(&mut r)?;
+    let slacks = r.fully_rebuffer(user_pin, resize_slacks_on)?;
     r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     Ok((r.out, slacks))
 }
@@ -1587,11 +1598,13 @@ pub fn fully_rebuffer_with_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, a
 /// one whole update.
 fn resize_slacks_on(r: &mut Repair<'_, '_>) -> Result<BTreeMap<String, f32>, Stop> {
     let ctx = r.ctx;
-    let special: BTreeSet<String> = r.design.as_design().netlist().nets.iter().map(|n| n.name.clone()).filter(|n| r.design.net_is_special(n)).collect();
+    let special: BTreeSet<String> = r.design.as_design().netlist().nets.iter().map(|n| n.name.clone()).filter(|n| !n.is_empty() && r.design.net_is_special(n)).collect();
     let edits = r.design.take_timer_edits();
     timed_all(ctx, r.design.as_design(), &mut r.timer, edits, |_, _, _| Ok(()))?;
     let levels = r.timer.inc[0].levels.clone();
-    let slacks = timed_all(ctx, r.design.as_design(), &mut r.timer, TimerEdits::default(), |gs, ss, cs| {
+    // nothing edited since: no slot moved, so held graphs stand as they are
+    let none = TimerEdits { slots: Some(Default::default()), ..TimerEdits::default() };
+    let slacks = timed_all(ctx, r.design.as_design(), &mut r.timer, none, |gs, ss, cs| {
         let g = &gs[0];
         // `levelizedDrvrVertices`: on the timer's (incremental) levels
         let level: Vec<i32> = (0..g.vertices.len()).map(|v| g.with_vname(v, |n| levels.get(n).copied()).unwrap_or(0)).collect();
@@ -1710,13 +1723,14 @@ impl Repair<'_, '_> {
         Ok(Upto::MaxOfPins(loads))
     }
 
-    fn fully_rebuffer(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
-        let done = self.fully_rebuffer_held(user_pin);
-        if done.is_err() {
-            // the design goes back in the database's order on a stop too; the stop is what is reported
-            let _ = self.timer.unhold(self.design);
-        }
-        done
+    /// [`Repair::fully_rebuffer_held`], then `read` on the timer it left, still held.
+    fn fully_rebuffer<R>(&mut self, user_pin: Option<&str>, read: impl FnOnce(&mut Self) -> Result<R, Stop>) -> Result<R, Stop> {
+        let done = self.fully_rebuffer_held(user_pin).and_then(|()| read(self));
+        // the design goes back in the database's order on a stop too; the stop is what is reported
+        let finished = self.timer.finish(self.design);
+        let out = done?;
+        finished?;
+        Ok(out)
     }
 
     fn fully_rebuffer_held(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
@@ -1846,7 +1860,6 @@ impl Repair<'_, '_> {
             let after = Levels { delays: upto.clone(), arrivals: upto, requireds: Upto::Skip };
             timed_levels(self.ctx, self.design.as_design(), &mut self.timer, edits, &after, |_, _, _| Ok(()))?;
         }
-        self.timer.unhold(self.design)?;
         self.fr_progress(n, false, true, 0, interval, initial_area, removed, inserted);
         self.debug("rebuffer", 1, "Time spent".into());
         self.debug("rebuffer", 1, "----------".into());
