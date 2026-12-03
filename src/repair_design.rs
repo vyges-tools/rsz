@@ -1169,7 +1169,8 @@ pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer) -> Op
         return Some("annotated slews".into());
     }
     let fix: HashMap<(String, bool), usize> = f.vertices.iter().enumerate().map(|(i, v)| ((f.vname(i), v.is_driver), i)).collect();
-    for (v, x) in g.vertices.iter().enumerate() {
+    // a deleted vertex's id has no name in a fresh build
+    for (v, x) in g.vertices.iter().enumerate().filter(|&(v, _)| !g.is_free_vertex(v)) {
         let w = fix[&(g.vname(v), x.is_driver)];
         if g.slew[v] != f.slew[w] {
             return Some(format!("{}: slew {:?}, a fresh build {:?}", g.vname(v), g.slew[v], f.slew[w]));
