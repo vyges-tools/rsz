@@ -133,7 +133,7 @@ impl<'v, 'g> View<'v, 'g> {
         let ed = &self.g.edges[e];
         let set = match ed.kind {
             EdgeKind::Gate { set } => set.to_string(),
-            EdgeKind::Wire => "w".into(),
+            _ => "w".into(),
         };
         format!("{}>{}#{set}", self.g.vname(ed.from), self.g.vname(ed.to))
     }

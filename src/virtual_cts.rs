@@ -13,7 +13,7 @@ use vyges_sta::liberty::Role;
 fn edge_role(g: &Graph<'_>, e: usize) -> Option<Role> {
     match g.edges[e].kind {
         EdgeKind::Gate { set } => Some(g.arc_set(e, set).role),
-        EdgeKind::Wire => None,
+        _ => None,
     }
 }
 

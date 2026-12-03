@@ -231,7 +231,7 @@ fn is_reg_clk(g: &vyges_sta::graph::Graph<'_>, v: usize) -> bool {
             let vx = &g.vertices[g.edges[e].to];
             vx.lib.and_then(|l| g.libs.get(l)).and_then(|l| l.cells.get(vx.cell.as_deref()?)).is_some_and(|c| matches!(c.arc_sets[set].role, Role::RegClkToQ | Role::LatchEnToQ))
         }
-        EdgeKind::Wire => false,
+        _ => false,
     })
 }
 

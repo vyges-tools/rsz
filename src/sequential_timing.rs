@@ -206,7 +206,7 @@ fn expanded(search: &Search<'_, '_>, g: &Graph<'_>, v: usize, path: &Path) -> (V
     }
     let role = |e: usize| match g.edges[e].kind {
         EdgeKind::Gate { set } => Some(g.arc_set(e, set).role),
-        EdgeKind::Wire => None,
+        _ => None,
     };
     let mut start_from_end = None;
     for (i, (_, p)) in chain.iter().enumerate() {
