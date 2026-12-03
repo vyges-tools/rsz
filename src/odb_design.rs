@@ -859,6 +859,11 @@ impl CliDesign<'_> {
     pub fn hold_order(&mut self, hold: bool) -> Result<(), String> {
         self.timer.hold_order = hold;
         if hold {
+            // the order is read here, once, not by the first edit: an edit that has to read it moves
+            // every slot, and the timing graphs made before it cannot take that in place
+            if self.kept_order().is_none() {
+                self.inst_pos = DbOrder::read(self.db, &self.netlist).map(|ord| (std::sync::Arc::downgrade(&self.netlist), ord));
+            }
             return Ok(());
         }
         let Some((w, ord)) = self.inst_pos.as_mut() else { return Ok(()) };
