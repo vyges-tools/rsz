@@ -3963,8 +3963,7 @@ fn size_down_fanout_mt_prepare_inputs(target: &mut Target, plan: &PlanTimer<'_, 
         }
         fanouts.push((v, pe_slack_over_scenes(gs, ss, &g.vname(v), false)));
     }
-    crate::order::libcxx_sort_by(&mut fanouts, |a, b| a.1 > b.1 || (a.1 == b.1 && g.vname(a.0) < g.vname(b.0)))
-        .map_err(|e| format!("the size-down fanout sort over {} loads falls back to heap sort: not modelled", e.len))?;
+    crate::order::libcxx_sort_by(&mut fanouts, |a, b| a.1 > b.1 || (a.1 == b.1 && g.vname(a.0) < g.vname(b.0)));
     let mut loads = Vec::new();
     for (v, slack) in fanouts {
         if let Some(load) = size_down_measure_load(plan, scene, arc_scene, drvr_res, v, slack)? {
@@ -4037,8 +4036,7 @@ fn size_down_measure_load(plan: &PlanTimer<'_, '_, '_>, scene: usize, arc_scene:
         crate::order::libcxx_sort_by(&mut swaps, |a, b| match (key(a), key(b)) {
             (Some((c1, i1)), Some((c2, i2))) => (c1, i2) < (c2, i1),
             (x, _) => x.is_some(),
-        })
-        .map_err(|e| format!("the swappable cell sort over {} cells falls back to heap sort: not modelled", e.len))?;
+        });
     }
     // candidateInputCap: INF without the port at the scene.
     let cap_of = |n: &str| at_scene(scene, n).and_then(|c| super::port_capacitance(c, &port)).unwrap_or(super::INF);

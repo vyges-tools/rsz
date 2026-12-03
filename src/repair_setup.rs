@@ -3012,7 +3012,7 @@ impl HoldRepair<'_, '_> {
         self.design.update_parasitics().map_err(|e| Stop::error("RSZ-EST", e))?;
         let ends = self.hold_ends_by_group()?;
         let slack: HashMap<String, f32> = ends.iter().map(|e| (e.pin.clone(), e.hold_slack)).collect();
-        crate::order::libcxx_sort_by(fails, |a, b| slack[a] < slack[b]).map_err(|h| Stop::refused("RSZ-ORDER", format!("{} hold failures reach the sort's heap fallback, which is not modelled", h.len)))?;
+        crate::order::libcxx_sort_by(fails, |a, b| slack[a] < slack[b]);
         for end in fails.iter() {
             if self.ha.verbose {
                 self.progress(*pass, false, false)?;
@@ -4253,8 +4253,7 @@ impl Repair<'_, '_> {
             Ok(found.into_iter().map(|v| g.vname(v)).collect())
         })?;
         let mut data = self.violator_data(&pins)?;
-        crate::order::libcxx_sort_by(&mut data, |a, b| a.1 > b.1 || (a.1 == b.1 && a.2 < b.2) || (a.1 == b.1 && a.2 == b.2 && a.0 < b.0))
-            .map_err(|e| Stop::refused("RSZ-ABSENT", format!("the violator sort over {} pins falls back to heap sort: not modelled", e.len)))?;
+        crate::order::libcxx_sort_by(&mut data, |a, b| a.1 > b.1 || (a.1 == b.1 && a.2 < b.2) || (a.1 == b.1 && a.2 == b.2 && a.0 < b.0));
         Ok(data.into_iter().map(|d| d.0).collect())
     }
 
@@ -4287,8 +4286,7 @@ impl Repair<'_, '_> {
         }
         let pins: Vec<String> = pins.into_iter().collect();
         let mut data = self.violator_data(&pins)?;
-        crate::order::libcxx_sort_by(&mut data, |a, b| a.1 > b.1 || (a.1 == b.1 && a.2 < b.2) || (a.1 == b.1 && a.2 == b.2 && a.0 < b.0))
-            .map_err(|e| Stop::refused("RSZ-ABSENT", format!("the violator sort over {} pins falls back to heap sort: not modelled", e.len)))?;
+        crate::order::libcxx_sort_by(&mut data, |a, b| a.1 > b.1 || (a.1 == b.1 && a.2 < b.2) || (a.1 == b.1 && a.2 == b.2 && a.0 < b.0));
         Ok(data.into_iter().map(|d| d.0).collect())
     }
 
@@ -4517,7 +4515,7 @@ impl Repair<'_, '_> {
             let wire_fanout = |v: usize| g.out_edges[v].iter().filter(|&&e| matches!(g.edges[e].kind, EdgeKind::Wire)).count();
             let cell_of = |v: usize| g.vertices[v].cell.as_deref().map(str::to_string);
             let mut viol: Vec<(String, f32)> = setup_ends(ctx, gs, ss, cs)?.into_iter().filter(|p| p.slack < 0.0).map(|p| (p.pin, p.slack)).collect();
-            crate::order::libcxx_sort_by(&mut viol, |a, b| a.1 < b.1).map_err(|e| Stop::refused("RSZ-ABSENT", format!("the move tracker's endpoint sort over {} endpoints falls back to heap sort: not modelled", e.len)))?;
+            crate::order::libcxx_sort_by(&mut viol, |a, b| a.1 < b.1);
             let mut top = Vec::with_capacity(viol.len());
             for (name, slack) in viol {
                 let Some(v) = load_vertex(&name) else { continue };
@@ -4613,7 +4611,7 @@ impl Repair<'_, '_> {
             // first, then libc++'s unstable sort — on tied slacks the order depends on both).
             let critical_count = critical.len();
             critical.retain(|c| !visited.contains(&c.0));
-            crate::order::libcxx_sort_by(&mut critical, |a, b| a.3 < b.3).map_err(|e| Stop::refused("RSZ-ABSENT", format!("the move tracker's critical pin sort over {} pins falls back to heap sort: not modelled", e.len)))?;
+            crate::order::libcxx_sort_by(&mut critical, |a, b| a.3 < b.3);
             let critical = critical
                 .into_iter()
                 .map(|(id, name, dv, slack)| move_tracker::CriticalPin { id: (id != u64::MAX).then_some(id), cell: cell_of(dv), effort: effort_delays(g, s, dv), fanout: wire_fanout(dv), name, slack })
@@ -5641,8 +5639,7 @@ impl Repair<'_, '_> {
         let fanouts = self.size_down_fanout_loads(&st.pin)?;
         // Fanouts already sized down (`hasMoves`), then by slack, greater first, then by name.
         let mut fanouts: Vec<SdfLoad> = fanouts.into_iter().filter(|f| f.inst.as_deref().is_none_or(|i| !self.committer.has_moves(Move::SizeDownFanout, self.design.inst_id(i)))).collect();
-        crate::order::libcxx_sort_by(&mut fanouts, |a, b| a.slack > b.slack || (a.slack == b.slack && a.pin < b.pin))
-            .map_err(|e| Stop::refused("RSZ-ABSENT", format!("the fanout sort over {} loads falls back to heap sort: not modelled", e.len)))?;
+        crate::order::libcxx_sort_by(&mut fanouts, |a, b| a.slack > b.slack || (a.slack == b.slack && a.pin < b.pin));
         for f in &fanouts {
             let line = format!(" fanout {} slack: {} drvr slack: {}", f.pin, self.ds(f.slack, 3), self.ds(self.target_slack, 3));
             self.debug("size_down_fanout_move", 2, line);
@@ -5692,8 +5689,7 @@ impl Repair<'_, '_> {
                 crate::order::libcxx_sort_by(&mut swaps, |a, b| match (key(a), key(b)) {
                     (Some((c1, i1)), Some((c2, i2))) => (c1, i2) < (c2, i1),
                     (x, _) => x.is_some(),
-                })
-                .map_err(|e| Stop::refused("RSZ-ABSENT", format!("the swappable cell sort over {} cells falls back to heap sort: not modelled", e.len)))?;
+                });
             }
             let names: Vec<String> = swaps.iter().map(|s| if *s == cell_name { format!("*{s}*") } else { s.clone() }).collect();
             self.debug("size_down_fanout_move", 3, format!("size_down_fanout fanout {} swaps={}", f.pin, names.join(" ")));

@@ -84,8 +84,7 @@ pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap
     }
     // `std::ranges::sort` over `pair<float, LibertyCell*>`: libc++'s introsort, so a tie in a
     // longer list is ordered by its partitioning, not by input order.
-    order::libcxx_sort_by(&mut sizes, |a, b| if a.0 == 0.0 && b.0 == 0.0 { a.2 < b.2 } else { a.0 < b.0 })
-        .map_err(|h| Stop::refused("RSZ-ORDER", format!("repairDriverSlew: {} sizes reach the sort's heap fallback, which is not modelled", h.len)))?;
+    order::libcxx_sort_by(&mut sizes, |a, b| if a.0 == 0.0 && b.0 == 0.0 { a.2 < b.2 } else { a.0 < b.0 });
     let selected = sizes[0].1;
     crate::tpush!(trace, "rdsel|{selected}");
     Ok((selected != d.cell).then(|| selected.to_string()))

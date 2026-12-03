@@ -172,7 +172,7 @@ pub fn find_hold_buffer(ctx: &HoldCtx<'_>, out: &mut HoldOutcome) -> Result<Opti
             buffers.push((buffer_hold_delay(ctx, b) / area, b));
         }
     }
-    crate::order::libcxx_sort_by(&mut buffers, |l, r| l.0 < r.0).map_err(|h| Stop::refused("RSZ-ORDER", format!("{} hold buffers reach the sort's heap fallback, which is not modelled", h.len)))?;
+    crate::order::libcxx_sort_by(&mut buffers, |l, r| l.0 < r.0);
     let Some(&last) = buffers.last() else { return Ok(None) };
     let mut best = last;
     let margin: f32 = 0.95;

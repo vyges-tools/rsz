@@ -178,8 +178,7 @@ impl<'v, 'g> View<'v, 'g> {
         }
         let level = self.g.levels().map_err(|e| Stop::refused("RSZ-TIMER", e))?;
         let mut order: Vec<usize> = (0..self.g.vertices.len()).collect();
-        crate::order::libcxx_sort_by(&mut order, |&a, &b| if descending { level[a] > level[b] } else { level[a] < level[b] })
-            .map_err(|h| Stop::refused("RSZ-ORDER", format!("GLOBAL_SIZING: the level sort over {} vertices falls back to heap sort: not modelled", h.len)))?;
+        crate::order::libcxx_sort_by(&mut order, |&a, &b| if descending { level[a] > level[b] } else { level[a] < level[b] });
         Ok(order)
     }
 

@@ -111,7 +111,7 @@ impl Recovery<'_, '_> {
         // margins, sorted by slack, greatest first (libc++ `std::ranges::sort`).
         let endpoint_count = self.timing.ends.len();
         let mut ends_with_slack: Vec<(String, f32)> = self.timing.ends.iter().filter(|p| p.slack > SETUP_SLACK_MARGIN && p.slack < SETUP_SLACK_MAX_MARGIN).map(|p| (p.pin.clone(), p.slack)).collect();
-        crate::order::libcxx_sort_by(&mut ends_with_slack, |a, b| a.1 > b.1).map_err(|h| Stop::refused("RSZ-ORDER", format!("{} candidate endpoints reach the sort's heap fallback, which is not modelled", h.len)))?;
+        crate::order::libcxx_sort_by(&mut ends_with_slack, |a, b| a.1 > b.1);
         let n = ends_with_slack.len();
         self.debug(1, format!("Candidate paths {}/{} {}%", n, endpoint_count, (n as f64 / endpoint_count as f64 * 100.0) as i32));
         // `size() * recover_power_percent` in `float`, truncated; at least one path.

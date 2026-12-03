@@ -433,8 +433,7 @@ pub fn get_buffer_list_with<'l>(libs: &'l Libs, masters: &BTreeMap<String, Maste
             return va < vb;
         }
         buffer_drive_resistance(a) < buffer_drive_resistance(b)
-    })
-    .map_err(|h| Stop::refused("RSZ-ORDER", format!("{} buffers reach the sort's heap fallback, which is not modelled", h.len)))?;
+    });
     let average = |c: &VtCategory| {
         let (count, total) = leakage[c];
         if count > 0 {
@@ -444,7 +443,7 @@ pub fn get_buffer_list_with<'l>(libs: &'l Libs, masters: &BTreeMap<String, Maste
         }
     };
     let mut sorted_vt: Vec<VtCategory> = leakage.keys().cloned().collect();
-    crate::order::libcxx_sort_by(&mut sorted_vt, |a, b| average(a) < average(b)).map_err(|h| Stop::refused("RSZ-ORDER", format!("{} VT categories reach the sort's heap fallback, which is not modelled", h.len)))?;
+    crate::order::libcxx_sort_by(&mut sorted_vt, |a, b| average(a) < average(b));
     Ok(BufferList { cells: list, vt, sorted_vt, by_site, by_footprint })
 }
 

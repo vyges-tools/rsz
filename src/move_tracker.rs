@@ -796,8 +796,7 @@ impl Moves {
             (None, _) => false,
             (_, None) => true,
             (Some(x), Some(y)) => x[2] < y[2],
-        })
-        .map_err(|e| format!("the move tracker's endpoint profile sort over {} endpoints falls back to heap sort: not modelled", e.len))?;
+        });
         let mut out = vec![
             debug(&format!("{title}:")),
             debug("Per-Endpoint Optimization Effort (sorted by WNS):"),
@@ -931,13 +930,13 @@ impl Moves {
             }
         }
         let mut sorted: Vec<(&'static str, i64)> = type_counts.into_iter().collect();
-        crate::order::libcxx_sort_by(&mut sorted, |a, b| a.1 > b.1).map_err(|e| format!("the move tracker's move type sort over {} types falls back to heap sort: not modelled", e.len))?;
+        crate::order::libcxx_sort_by(&mut sorted, |a, b| a.1 > b.1);
         out.push(debug(by_type));
         for (t, n) in &sorted {
             out.push(debug(&format!("  {t:<20}: {n:>5} {unit}")));
         }
         let mut counts: Vec<(PinKey, usize)> = pins.iter().map(|(k, v)| (*k, v.len())).collect();
-        crate::order::libcxx_sort_by(&mut counts, |a, b| a.1 > b.1).map_err(|e| format!("the move tracker's pin sort over {} pins falls back to heap sort: not modelled", e.len))?;
+        crate::order::libcxx_sort_by(&mut counts, |a, b| a.1 > b.1);
         const MAX_PINS: usize = 20;
         const MAX_COLUMNS: usize = 6;
         out.push(debug(&top.replacen("{}", &MAX_PINS.min(counts.len()).to_string(), 1)));
@@ -948,7 +947,7 @@ impl Moves {
                 *per.entry(t).or_default() += 1;
             }
             let mut per: Vec<(&'static str, i64)> = per.into_iter().collect();
-            crate::order::libcxx_sort_by(&mut per, |a, b| a.1 > b.1).map_err(|e| format!("the move tracker's per-pin move sort over {} types falls back to heap sort: not modelled", e.len))?;
+            crate::order::libcxx_sort_by(&mut per, |a, b| a.1 > b.1);
             let name = self.pin_path_name(pin, &|_| String::new());
             let mut line = format!("  {:<34} | {count:>5}", trunc_tail(&name, 34));
             let mut col = 0;

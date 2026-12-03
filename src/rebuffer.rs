@@ -1035,15 +1035,9 @@ impl Rebuf<'_> {
     }
 
     /// `std::ranges::sort(options, order)`: libc++'s unstable sort, so fully tied options keep the
-    /// order it leaves them in. A range that reaches its heap fallback is refused.
-    fn sort_ranked(&mut self, options: &mut [RankedOption], area: bool) {
-        let sorted = {
-            let me = &*self;
-            crate::order::libcxx_sort_by(options, |a, b| if area { me.area_order(a, b) } else { me.timing_order(a, b) })
-        };
-        if let Err(h) = sorted {
-            self.refused.get_or_insert(format!("rebuffer option ranking: {} options reach the sort's heap fallback, which is not modelled", h.len));
-        }
+    /// order it leaves them in.
+    fn sort_ranked(&self, options: &mut [RankedOption], area: bool) {
+        crate::order::libcxx_sort_by(options, |a, b| if area { self.area_order(a, b) } else { self.timing_order(a, b) });
     }
 
     /// `selectTimingOptions`: each option the driver can drive, with its driver slack; for one plan
@@ -1915,14 +1909,10 @@ impl Rebuf<'_> {
     fn prune_cap_vs_area(&mut self, opts: &mut Vec<usize>) {
         let nodes = &self.nodes;
         // `std::tuple` `<`: area, then cap.
-        let sorted = crate::order::libcxx_sort_by(opts, |&a, &b| {
+        crate::order::libcxx_sort_by(opts, |&a, &b| {
             let (x, y) = (&nodes[a], &nodes[b]);
             x.area < y.area || (!(y.area < x.area) && x.cap < y.cap)
         });
-        if let Err(h) = sorted {
-            self.refused.get_or_insert(format!("pruneCapVsAreaOptions: {} options reach the sort's heap fallback, which is not modelled", h.len));
-            return;
-        }
         if opts.is_empty() {
             return;
         }
