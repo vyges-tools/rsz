@@ -224,10 +224,13 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
         let sc = timing::Scenes::new(&graphs);
         (0..graphs.len()).map(|k| loads.iter().filter_map(|&v| timing::load_limit(&sc, k, v, &inputs.limits).map(|(vk, l)| (vk, v, l))).collect()).collect()
     };
-    let mut per_scene: Vec<Vec<timing::Annotation>> = Vec::new();
-    for (k, g) in graphs.iter_mut().enumerate() {
-        per_scene.push(timing::annotate_load_slews(g, &items[k], design.parasitics(k)).map_err(|e| Stop::refused("RSZ-TIMER", e))?);
-    }
+    // The incremental timer from here: the design timed once, unannotated (`findAllArrivals`), then
+    // the annotations re-timed from; every edit from the repair's start on is recorded for it.
+    let hold = std::env::var_os("VYGES_RSZ_DCALC").is_none();
+    let parasitics: Vec<_> = (0..graphs.len()).map(|k| design.parasitics(k)).collect();
+    let mut incs = session_timers(&mut graphs, &netlist, &parasitics, args.sta_levels.as_ref()).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
+    crate::stage("rd:findDelays");
+    let per_scene = timing::annotate_load_slews(&mut graphs, &mut incs, &items, &parasitics).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
     let g0 = &graphs[0];
     let mut annotated: Vec<HashMap<String, f32>> = vec![HashMap::new(); graphs.len()];
     let mut drvr_with_load_slew_viol: HashMap<String, usize> = HashMap::new();
@@ -269,30 +272,11 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
     // Fix violations from outputs to inputs: the drivers, levelized ONCE, from the LAST.
     let drivers: Vec<String> = timing::levelized_drvr_vertices(g0, &level).into_iter().map(|d| g0.vname(d)).collect();
     crate::stage("rd:levelizedDrvrVertices");
-    // The incremental timer from here: the forward pass's timed graphs are its state (delays
-    // exist), and every edit from now on is recorded for it.
-    let hold = std::env::var_os("VYGES_RSZ_DCALC").is_none();
     let timer = if hold {
         design.start_timer_edits().map_err(|e| Stop::refused("RSZ-TIMER", e))?;
-        let mut incs = Vec::with_capacity(graphs.len());
-        for g in &graphs {
-            // scene 0's timer prints the graph-edit trace (`VYGES_STA_GRAPH_TRACE`)
-            let mut t = IncTimer::default();
-            // as the reference's ONE graph: the first scene's timer keeps the levels, cells and
-            // net drivers and takes each edit; the others follow it, with one set of names
-            if let Some(first) = incs.first() {
-                t.follow(first);
-            }
-            t.trace_edits = incs.is_empty();
-            t.track_netlist(&netlist);
-            // a carried session: its levels stand until an edit relevelizes them
-            if let (Some(l), true) = (&args.sta_levels, incs.is_empty()) {
-                t.levels = l.iter().map(|(k, v)| (t.intern(k), *v)).collect();
-            }
-            t.relevelize(g).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
-            t.export(g);
-            t.delays_exist = true;
-            incs.push(t);
+        // the state by name: the repair's graphs are built under its own annotations
+        for (inc, g) in incs.iter_mut().zip(graphs.iter_mut()) {
+            inc.release(g).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
         }
         Some(incs)
     } else {
@@ -2119,6 +2103,32 @@ fn session_levels<'v>(names: impl Iterator<Item = &'v str>, fresh: Vec<i32>, car
         None => fresh,
         Some(l) => names.map(|n| l.get(n).copied().unwrap_or(0)).collect(),
     }
+}
+
+/// The scenes' incremental timers over `graphs`, timed whole and holding the values: the first
+/// scene's keeps the levels, cells and net drivers and takes each edit (the reference has ONE
+/// graph); the others follow it, with one set of names.
+fn session_timers(graphs: &mut [Graph<'_>], netlist: &Netlist, parasitics: &[&HashMap<String, vyges_sta::graph::NetParasitics>], carried: Option<&BTreeMap<String, i32>>) -> Result<Vec<IncTimer>, String> {
+    let mut incs: Vec<IncTimer> = Vec::with_capacity(graphs.len());
+    for (g, par) in graphs.iter_mut().zip(parasitics) {
+        let mut t = IncTimer::default();
+        if let Some(first) = incs.first() {
+            t.follow(first);
+        }
+        // scene 0's timer prints the graph-edit trace (`VYGES_STA_GRAPH_TRACE`)
+        t.trace_edits = incs.is_empty();
+        t.track_netlist(netlist);
+        // a carried session: its levels stand until an edit relevelizes them
+        if let (Some(l), true) = (carried, incs.is_empty()) {
+            t.levels = l.iter().map(|(k, v)| (t.intern(k), *v)).collect();
+        }
+        t.relevelize(g)?;
+        g.find_delays(par, None)?;
+        t.hold_timed(g)?;
+        t.delays_exist = true;
+        incs.push(t);
+    }
+    Ok(incs)
 }
 
 /// The timer's preambles: the graph over the netlist, its levels (`ensureLevelized`), refused

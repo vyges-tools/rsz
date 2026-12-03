@@ -241,19 +241,38 @@ pub fn load_limit(sc: &Scenes<'_, '_>, k: usize, v: usize, limits: &Limits) -> O
     Some((vk, max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, limits)))
 }
 
-/// The forward pass of `RepairDesign::repairDesign` in ONE scene: each load (`(scene vertex,
-/// scene 0 vertex, limit)`, in the reference's order) whose max slew in this scene exceeds its
-/// limit on either transition is held at that limit on both, so the excess does not propagate.
-/// The timer times every load after its fanin, so holding a load inside the delay calculation
-/// gives the reference's level-ordered `findDelays` + annotate the same slews. Scenes do not
-/// interact in delay calculation, so each is annotated on its own graph. Returns the annotated
-/// loads (scene 0's vertices), in order.
-pub fn annotate_load_slews(g: &mut Graph<'_>, items: &[(usize, usize, f32)], parasitics: &std::collections::HashMap<String, vyges_sta::graph::NetParasitics>) -> Result<Vec<Annotation>, String> {
-    g.slew_limit = items.iter().map(|&(vk, _, l)| (vk, l)).collect();
-    g.find_delays(parasitics, None)?;
-    let clamped: std::collections::BTreeSet<usize> = g.clamped.iter().copied().collect();
-    let out: Vec<Annotation> = items.iter().filter(|(vk, ..)| clamped.contains(vk)).map(|&(_, v, limit)| Annotation { load: v, limit }).collect();
-    debug_assert!(items.iter().filter(|(vk, ..)| clamped.contains(vk)).all(|&(vk, _, l)| g.slew[vk][RISE][MAX] == l && g.slew[vk][FALL][MAX] == l));
+/// The forward pass of `RepairDesign::repairDesign`: each load (`items[k]`: scene `k`'s vertex,
+/// scene 0's, its limit, in the reference's order) whose max slew exceeds its limit on either
+/// transition is annotated at that limit on both, so the excess does not propagate.
+///
+/// 🔑 The design is already timed WITHOUT the annotations, and each one re-times only what it moves
+/// beyond fuzzy equality ([`vyges_sta::incr::annotate_by_level`]): past there the slews stay as they
+/// were, in the last digits not those of a whole timing with the annotations in place. Returns
+/// each scene's annotated loads (scene 0's vertices), in order.
+pub fn annotate_load_slews(graphs: &mut [Graph<'_>], incs: &mut [vyges_sta::incr::IncTimer], items: &[Vec<(usize, usize, f32)>], parasitics: &[&std::collections::HashMap<String, vyges_sta::graph::NetParasitics>]) -> Result<Vec<Vec<Annotation>>, String> {
+    let mut by_level: std::collections::BTreeMap<i32, Vec<(usize, usize, usize, f32)>> = Default::default();
+    for (k, loads) in items.iter().enumerate() {
+        for &(vk, v, limit) in loads {
+            // a load no arc or wire drives has no slew to hold
+            if graphs[k].in_edges[vk].iter().all(|&e| graphs[k].is_check(e)) {
+                continue;
+            }
+            let level = graphs[0].with_vname(v, |n| incs[0].levels.get(n).copied()).unwrap_or(0);
+            by_level.entry(level).or_default().push((k, vk, v, limit));
+        }
+    }
+    let levels: Vec<i32> = by_level.keys().copied().collect();
+    let mut out: Vec<Vec<Annotation>> = vec![Vec::new(); graphs.len()];
+    vyges_sta::incr::annotate_by_level(incs, graphs, parasitics, &levels, |level, gs| {
+        let over: Vec<_> = by_level[&level].iter().copied().filter(|&(k, vk, _, limit)| gs[k].slew[vk][RISE][MAX] > limit || gs[k].slew[vk][FALL][MAX] > limit).collect();
+        vyges_sta::scenes::annotate_max_slews(gs, vyges_sta::scenes::AnnotationScope::PinFold, &over);
+        over.iter()
+            .map(|&(k, _, v, limit)| {
+                out[k].push(Annotation { load: v, limit });
+                gs[0].vname(v)
+            })
+            .collect()
+    })?;
     Ok(out)
 }
 
