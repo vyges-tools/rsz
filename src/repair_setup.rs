@@ -578,16 +578,9 @@ fn timed_all<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, e
     timed_levels(ctx, design, timer, edits, &Levels::ALL, read)
 }
 
-/// The incremental timers brought up to date with the design's STRUCTURE only (`edits` replayed,
-/// `ensureLevelized`), no delay, arrival or required pass: `read` gets the scenes' graphs, their
-/// clock pins and the levels. The edits' invalidations stay pending for the next timed update.
-fn levelized<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edits: TimerEdits, read: impl FnOnce(&[Graph<'_>], &[BTreeSet<usize>], &HashMap<vyges_sta::incr::Name, i32>) -> Result<R, Stop>) -> Result<R, Stop> {
-    // (called before the timer holds anything: nothing to keep for the next update)
-    let Brought { graphs, clocks: all_clocks, searches: _ } = brought_on(ctx, design, timer, &edits)?;
-    for (inc, gk) in timer.inc.iter_mut().zip(&graphs) {
-        inc.relevelize(gk).map_err(timer_stop)?;
-    }
-    read(&graphs, &all_clocks, &timer.inc[0].levels)
+/// Nothing edited since the last take: no slot moved, so held graphs stand as they are.
+fn no_edits() -> TimerEdits {
+    TimerEdits { slots: Some(Default::default()), ..TimerEdits::default() }
 }
 
 /// How far one timer pass goes (`findDelays(level)`, `findArrivals(level)`, `findRequireds(level)`):
@@ -1564,10 +1557,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
 /// area passes), the new tree exported as `place` instances and the old buffers removed; the
 /// progress table.
 pub fn fully_rebuffer(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args, user_pin: Option<&str>) -> Result<Outcome, Stop> {
-    let mut r = Repair::new(ctx, design, args)?;
-    r.fully_rebuffer(user_pin, |_| Ok(()))?;
-    r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    Ok(r.out)
+    Ok(Repair::held(ctx, design, args, |r| r.fully_rebuffer(user_pin))?.0)
 }
 
 /// Each net's slack, and the timer's levels the call left (see [`Args::sta_levels`]).
@@ -1578,19 +1568,18 @@ pub type SlacksAndLevels = (BTreeMap<String, f32>, BTreeMap<String, i32>);
 /// one) — not a constant pin, a special net or a clock pin. By net; a later (lower) driver of a
 /// net overwrites.
 pub fn resize_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) -> Result<SlacksAndLevels, Stop> {
-    let mut r = Repair::new(ctx, design, args)?;
-    let slacks = resize_slacks_on(&mut r)?;
-    Ok((slacks, r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect()))
+    let (out, slacks) = Repair::held(ctx, design, args, resize_slacks_on)?;
+    Ok((slacks, out.levels))
 }
 
 /// [`fully_rebuffer`], then [`resize_slacks`] on the SAME timer — `Resizer::findResizeSlacks`:
 /// `findResizeSlacks1` reads `Sta::slack` on the timer the rebuffering left (its incremental
 /// state, not a fresh timing: the two can differ in the last bit).
 pub fn fully_rebuffer_with_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args, user_pin: Option<&str>) -> Result<(Outcome, BTreeMap<String, f32>), Stop> {
-    let mut r = Repair::new(ctx, design, args)?;
-    let slacks = r.fully_rebuffer(user_pin, resize_slacks_on)?;
-    r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    Ok((r.out, slacks))
+    Repair::held(ctx, design, args, |r| {
+        r.fully_rebuffer(user_pin)?;
+        resize_slacks_on(r)
+    })
 }
 
 /// `findResizeSlacks1` on the repair's timer: each `Sta::slack(drvr)` brings the delays and the
@@ -1602,9 +1591,7 @@ fn resize_slacks_on(r: &mut Repair<'_, '_>) -> Result<BTreeMap<String, f32>, Sto
     let edits = r.design.take_timer_edits();
     timed_all(ctx, r.design.as_design(), &mut r.timer, edits, |_, _, _| Ok(()))?;
     let levels = r.timer.inc[0].levels.clone();
-    // nothing edited since: no slot moved, so held graphs stand as they are
-    let none = TimerEdits { slots: Some(Default::default()), ..TimerEdits::default() };
-    let slacks = timed_all(ctx, r.design.as_design(), &mut r.timer, none, |gs, ss, cs| {
+    let slacks = timed_all(ctx, r.design.as_design(), &mut r.timer, no_edits(), |gs, ss, cs| {
         let g = &gs[0];
         // `levelizedDrvrVertices`: on the timer's (incremental) levels
         let level: Vec<i32> = (0..g.vertices.len()).map(|v| g.with_vname(v, |n| levels.get(n).copied()).unwrap_or(0)).collect();
@@ -1655,8 +1642,11 @@ impl Repair<'_, '_> {
         let edits = self.design.take_timer_edits();
         let ctx = self.ctx;
         // `ensureLevelized()` then `levelizedDrvrVertices()`: the drivers are listed on the levels
-        // alone. No timing pass here; `fully_rebuffer`'s `findRequireds()` is the first.
-        levelized(ctx, self.design.as_design(), &mut self.timer, edits, |gs, cs, levels| {
+        // alone, no timing pass.
+        let no_pass = Levels { delays: Upto::Skip, arrivals: Upto::Skip, requireds: Upto::Skip };
+        timed_levels(ctx, self.design.as_design(), &mut self.timer, edits, &no_pass, |_, _, _| Ok(()))?;
+        let levels = self.timer.inc[0].levels.clone();
+        timed_levels(ctx, self.design.as_design(), &mut self.timer, no_edits(), &no_pass, |gs, _, cs| {
             let g = &gs[0];
             let level: Vec<i32> = (0..g.vertices.len()).map(|v| g.with_vname(v, |n| levels.get(n).copied()).unwrap_or(0)).collect();
             let port_buffer = port_buffers(&g.netlist);
@@ -1723,17 +1713,7 @@ impl Repair<'_, '_> {
         Ok(Upto::MaxOfPins(loads))
     }
 
-    /// [`Repair::fully_rebuffer_held`], then `read` on the timer it left, still held.
-    fn fully_rebuffer<R>(&mut self, user_pin: Option<&str>, read: impl FnOnce(&mut Self) -> Result<R, Stop>) -> Result<R, Stop> {
-        let done = self.fully_rebuffer_held(user_pin).and_then(|()| read(self));
-        // the design goes back in the database's order on a stop too; the stop is what is reported
-        let finished = self.timer.finish(self.design);
-        let out = done?;
-        finished?;
-        Ok(out)
-    }
-
-    fn fully_rebuffer_held(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
+    fn fully_rebuffer(&mut self, user_pin: Option<&str>) -> Result<(), Stop> {
         let rctx = self.ctx.rebuffer.ok_or_else(|| Stop::refused("RSZ-ABSENT", "fully_rebuffer without characterized buffers".into()))?;
         let mut pins = self.fully_rebuffer_drivers()?;
         pins.reverse();
@@ -1749,8 +1729,6 @@ impl Repair<'_, '_> {
             interval = interval / 10 * 10;
         }
         let (mut removed, mut inserted) = (0i64, 0i64);
-        // one graph and one search per scene from here, edited as the design is
-        self.timer.hold(self.design)?;
         // `sta_->findRequireds()`: the whole timer, once, before the drivers
         let edits = self.design.take_timer_edits();
         timed_all(self.ctx, self.design.as_design(), &mut self.timer, edits, |_, _, _| Ok(()))?;
@@ -3366,8 +3344,35 @@ impl<'c, 'd> Repair<'c, 'd> {
     /// `RepairSetupContext` over the design: the timer, the first timing, the area and TNS before
     /// any move.
     fn new(ctx: &'c Ctx<'c>, design: &'d mut dyn SetupDesign, args: &'c Args) -> Result<Repair<'c, 'd>, Stop> {
+        let timer = Timer::new(design, ctx.libs.scene_count(), args.sta_levels.as_ref())?;
+        Self::on_timer(ctx, design, args, timer)
+    }
+
+    /// [`Repair::new`] with one graph and one search per scene from the first timing on, edited as
+    /// the design is ([`Timer::hold`]); `f` on it; then the timer is done with.
+    fn held<R>(ctx: &'c Ctx<'c>, design: &'d mut dyn SetupDesign, args: &'c Args, f: impl FnOnce(&mut Self) -> Result<R, Stop>) -> Result<(Outcome, R), Stop> {
         let mut timer = Timer::new(design, ctx.libs.scene_count(), args.sta_levels.as_ref())?;
-        let timing = snapshot(ctx, design.as_design(), &[], &mut timer, TimerEdits::default())?;
+        timer.hold(design)?;
+        let mut r = Self::on_timer(ctx, design, args, timer)?;
+        let done = f(&mut r);
+        // the design goes back in the database's order on a stop too; the stop is what is reported
+        let finished = r.timer.finish(r.design);
+        let out = done?;
+        finished?;
+        r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        Ok((r.out, out))
+    }
+
+    fn on_timer(ctx: &'c Ctx<'c>, design: &'d mut dyn SetupDesign, args: &'c Args, mut timer: Timer<'c>) -> Result<Repair<'c, 'd>, Stop> {
+        let timing = match snapshot(ctx, design.as_design(), &[], &mut timer, TimerEdits::default()) {
+            Ok(t) => t,
+            Err(e) => {
+                if timer.holding {
+                    let _ = timer.finish(design);
+                }
+                return Err(e);
+            }
+        };
         // RepairSetupContext: the area and TNS before any move.
         let initial_design_area = design.design_area();
         // `Resizer::init`: `initDesignArea`.
