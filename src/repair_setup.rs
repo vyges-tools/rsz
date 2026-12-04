@@ -857,7 +857,7 @@ fn check_graphs(ctx: &Ctx<'_>, design: &dyn Design, timer: &Timer<'_>, graphs: &
     for (k, (g, f)) in graphs.iter().zip(fresh.graphs.iter_mut()).enumerate() {
         let inc = timer.by_name(k, g);
         inc.import(f);
-        if let Some(why) = crate::repair_design::edited_differs(g, f, &inc) {
+        if let Some(why) = crate::repair_design::edited_differs(g, f, &inc, &timer.inc[0].delay_queue) {
             return Err(Stop::refused("RSZ-EDIT", format!("scene {k}: the graph edited in place differs: {why}")));
         }
     }

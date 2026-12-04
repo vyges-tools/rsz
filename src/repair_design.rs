@@ -1049,7 +1049,7 @@ fn timer_graphs<'n>(inputs: &Inputs<'n>, design: &mut dyn Design, annotated: &[H
                 incs[k].release(g).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
             }
             incs[k].import(f);
-            if let Some(why) = edited_differs(g, f, &incs[k]) {
+            if let Some(why) = edited_differs(g, f, &incs[k], &incs[0].delay_queue) {
                 return Err(Stop::refused("RSZ-EDIT", format!("scene {k}, edit {}: {why}", log.end())));
             }
             if held {
@@ -1139,8 +1139,9 @@ fn clock_touched(g: &Graph<'_>, events: &[String]) -> bool {
 /// the timer holds VALID. An edge at an invalid or queued vertex is left out: its delays are made
 /// again before they are read, and the two sides hold different stale ones by design — the edited
 /// graph the reference's (an equivalent swap keeps the edge and its delays, a new edge has 0), a
-/// fresh build whatever the timer stored under the edge's name.
-pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer) -> Option<String> {
+/// fresh build whatever the timer stored under the edge's name. `queued` is the first scene's queue,
+/// which every scene's delays are made from.
+pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer, queued: &vyges_sta::incr::LevelQueue) -> Option<String> {
     if let Some(why) = g.differs_from_build(f) {
         return Some(why);
     }
@@ -1160,7 +1161,7 @@ pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer) -> Op
             return Some(format!("{}: slew {:?}, a fresh build {:?}", g.vname(v), g.slew[v], f.slew[w]));
         }
     }
-    let pending = |name: &str| inc.invalid_delays.contains(name) || inc.delay_queue.contains(name);
+    let pending = |name: &str| inc.invalid_delays.contains(name) || queued.contains(name);
     let delays = |gr: &Graph<'_>| -> BTreeMap<(String, String, String), Vec<[u32; 2]>> {
         (0..gr.vertices.len())
             .flat_map(|v| gr.out_edges[v].iter().copied())
