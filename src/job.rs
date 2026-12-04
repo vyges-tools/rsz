@@ -1527,6 +1527,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 if !ideal_sources.is_empty() {
                     crate::timing::set_ideal_clock(&mut g, &ideal_sources);
                 }
+                // The rebuffering and the net slacks alone print nothing of the design's timing before
+                // them (no endpoints, no row 0), and their own timer times it: once, as the
+                // reference's one timer does. The two dumps below still ask for it.
+                let timed_first = fr.is_none() || std::env::var_os("VYGES_RSZ_DCALC_TRACE").is_some() || std::env::var_os("VYGES_RSZ_TIMING_DUMP").is_some();
                 // A diagnostic: the delay calculation's trace at the repair's start
                 // (`VYGES_RSZ_DCALC_TRACE=<file>`: each gate call and load), as the repair_design
                 // job's `dcalc_trace` writes it.
@@ -1534,7 +1538,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     let mut lines = Vec::new();
                     g.find_delays(&parasitics[0], Some(&mut lines))?;
                     std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?;
-                } else {
+                } else if timed_first {
                     g.find_delays(&parasitics[0], None)?;
                 }
                 // The repair searches the constraints the timer reports on (one `Sta` per run):
@@ -1567,8 +1571,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 }
                 let mut search = vyges_sta::search::Search::in_graph_order(&g, &ssdc);
                 search.constraints_modelled()?;
-                search.find_arrivals()?;
-                search.find_requireds()?;
+                if timed_first {
+                    search.find_arrivals()?;
+                    search.find_requireds()?;
+                }
                 // A diagnostic: every vertex's paths' arrivals, requireds and slews (seconds),
                 // to set against the reference's `report_checks -fields {slew}` along a path.
                 if let Ok(path) = std::env::var("VYGES_RSZ_TIMING_DUMP") {
@@ -1580,10 +1586,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     }
                     std::fs::write(&path, out).map_err(|e| format!("{path}: {e}"))?;
                 }
-                let (ends, starts) = rt::timing_points(&g, &search, &libs, &clocks)?;
+                let (ends, starts) = if timed_first { rt::timing_points(&g, &search, &libs, &clocks)? } else { Default::default() };
                 // Several corners: every scene timed on its own libraries and parasitics, each
                 // point's slack the least over the scenes (`Sta::slack` over every path).
-                let (ends, starts) = if libs.scene_count() > 1 {
+                let (ends, starts) = if timed_first && libs.scene_count() > 1 {
                     let mut per_scene = Vec::new();
                     for (k, par) in parasitics.iter().enumerate().take(libs.scene_count()) {
                         let mut gk = repair_design::timer_graph(&libs, k, &netlist, &env, &mpins).map_err(|e| e.message().to_string())?;
@@ -1725,7 +1731,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                             rb_sizes_store = match crate::rebuffer::characterize(&ci, &buffers.cells) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    lines.extend(match &group_ends { Some(ge) => group_row0(&violating, ge, time_scale), None => rt::row0(&ends, violating.len(), &starts, &violating_starts, time_scale) });
+                                    // no progress table in a rebuffering alone
+                                    if fr.is_none() {
+                                        lines.extend(match &group_ends { Some(ge) => group_row0(&violating, ge, time_scale), None => rt::row0(&ends, violating.len(), &starts, &violating_starts, time_scale) });
+                                    }
                                     timing_runs.push(json!({ "lines": lines, "endpoints": ends.len(), "violating_endpoints": violating.len() }));
                                     timing_stop = Some(format!("{e} (not modelled)"));
                                     break;
