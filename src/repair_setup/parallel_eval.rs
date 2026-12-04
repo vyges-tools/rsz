@@ -2990,7 +2990,8 @@ fn rebuffer_mt_make_tree_plans(target: &Target, plan: &PlanTimer<'_, '_, '_>, cf
     if let Some(w) = probe.warnings.first() {
         return Err(Stop::refused("RSZ-ABSENT", format!("RebufferMt planning warnings are not modelled: {w}")));
     }
-    let mut rbuf = crate::rebuffer::Rebuf::new(rctx, &probe);
+    // only the warnings of its trace are read: no debug line is built
+    let mut rbuf = crate::rebuffer::Rebuf::new(rctx, &probe, 0);
     let mut lines = Vec::new();
     let mut plans = rbuf.make_rebuffer_tree_plans(Some(load_pin), cfg.rebuffer_mt_max_candidates.max(1) as usize, &mut lines);
     for l in lines {

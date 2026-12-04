@@ -1774,7 +1774,7 @@ impl Repair<'_, '_> {
             for w in &probe.warnings {
                 self.report(w.clone());
             }
-            let mut rb = rebuffer::Rebuf::new(rctx, &probe);
+            let mut rb = rebuffer::Rebuf::new(rctx, &probe, self.debug_level("rebuffer"));
             let design = &*self.design;
             let res = rb.fully_rebuffer_tree(sta_slack, &|root, sinks| design.steiner_points(root, sinks));
             for (level, line) in std::mem::take(&mut rb.trace) {
@@ -3551,6 +3551,11 @@ impl Repair<'_, '_> {
     fn report(&mut self, line: String) {
         self.out.trace.push(line.clone());
         self.out.lines.push(line);
+    }
+
+    /// The group's `set_debug_level`, 0 when not set.
+    fn debug_level(&self, group: &str) -> i64 {
+        self.ctx.debug.get(&("RSZ".to_string(), group.to_string())).copied().unwrap_or(0)
     }
 
     /// `debugPrint(logger, RSZ, group, level, …)`: traced when the group's level reaches it.
@@ -5443,7 +5448,7 @@ impl Repair<'_, '_> {
         for w in &probe.warnings {
             self.report(w.clone());
         }
-        let mut rb = rebuffer::Rebuf::new(rctx, probe);
+        let mut rb = rebuffer::Rebuf::new(rctx, probe, self.debug_level("rebuffer"));
         let chosen = rb.rebuffer_pin();
         for (level, line) in std::mem::take(&mut rb.trace) {
             match level {

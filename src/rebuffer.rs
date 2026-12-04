@@ -686,6 +686,8 @@ pub struct Rebuf<'c> {
     /// `(level, line)` of the `rebuffer` debug group, in order; a `None` level is a report line
     /// (a warning the reference logs between them).
     pub trace: Vec<(Option<i64>, String)>,
+    /// `set_debug_level RSZ rebuffer`: 0 when not set.
+    debug_level: i64,
     /// The reference's error, where it stops (RSZ-0501).
     pub failed: Option<String>,
     /// A step the reference takes that is not modelled (refused by the caller).
@@ -696,12 +698,18 @@ pub struct Rebuf<'c> {
 
 /// `BufferedNet::to_string`, indented `level` spaces.
 impl Rebuf<'_> {
-    pub fn new<'c>(ctx: &'c Ctx<'c>, probe: &'c Probe) -> Rebuf<'c> {
-        Rebuf { ctx, nodes: probe.nodes.clone(), probe, drvr_load_high_water_mark: 0.0, trace: Vec::new(), failed: None, refused: None, pin: probe.pin.clone() }
+    pub fn new<'c>(ctx: &'c Ctx<'c>, probe: &'c Probe, debug_level: i64) -> Rebuf<'c> {
+        Rebuf { ctx, debug_level, nodes: probe.nodes.clone(), probe, drvr_load_high_water_mark: 0.0, trace: Vec::new(), failed: None, refused: None, pin: probe.pin.clone() }
     }
 
-    fn debug(&mut self, level: i64, line: String) {
-        self.trace.push((Some(level), line));
+    /// `debugPrint(logger, RSZ, "rebuffer", level, …)`: the line is built only when the group's level
+    /// reaches it, as the reference's macro does. There is one per option tried, and each counts the
+    /// buffers of its tree, so building the unread ones took a seventh of a whole-design rebuffer.
+    fn debug(&mut self, level: i64, line: impl FnOnce(&Self) -> String) {
+        if self.debug_level >= level {
+            let line = line(self);
+            self.trace.push((Some(level), line));
+        }
     }
 
     fn warn(&mut self, line: String) {
@@ -833,8 +841,7 @@ impl Rebuf<'_> {
         nz.slack_rf = prf;
         nz.max_load_slew = (f64::from(pml) - wire_res * (wire_cap / 2.0 + pc) * f64::from(self.ctx.slew_shape_factor)) as f32;
         if let Some(level) = level {
-            let line = format!("{:level$}wire wl {} {}", "", len, self.to_string(z));
-            self.debug(3, line);
+            self.debug(3, |s| format!("{:level$}wire wl {} {}", "", len, s.to_string(z)));
         }
         z
     }
@@ -904,8 +911,7 @@ impl Rebuf<'_> {
             return None;
         }
         self.drvr_load_high_water_mark = cap.max(self.drvr_load_high_water_mark);
-        let line = format!("option {:3}: {:2} buffers {:.2} area slack {} cap {}", index, self.buffer_count(n), f64::from(self.nodes[n].area), self.ctx.delay(slack.to_secs()), self.ctx.cap_str(cap));
-        self.debug(2, line);
+        self.debug(2, |s| format!("option {:3}: {:2} buffers {:.2} area slack {} cap {}", index, s.buffer_count(n), f64::from(s.nodes[n].area), s.ctx.delay(slack.to_secs()), s.ctx.cap_str(cap)));
         Some(slack)
     }
 
@@ -1049,7 +1055,7 @@ impl Rebuf<'_> {
             let mut best: Option<usize> = None;
             let mut best_index = 0;
             let mut i = 1;
-            self.debug(2, "timing-optimized options".into());
+            self.debug(2, |_| "timing-optimized options".into());
             for &p in top {
                 let Some(slack) = self.evaluate_option(p, i) else { continue };
                 if best.is_none() || self.nodes[p].slack_rf.is_none() || slack > best_slack {
@@ -1060,15 +1066,15 @@ impl Rebuf<'_> {
                 i += 1;
             }
             let Some(b) = best else {
-                self.debug(2, "no available option".into());
+                self.debug(2, |_| "no available option".into());
                 return Vec::new();
             };
-            self.debug(2, format!("best option {best_index}"));
+            self.debug(2, |_| format!("best option {best_index}"));
             return vec![RankedOption { option: Some(b), slack: best_slack, unconstrained: self.nodes[b].slack_rf.is_none(), index: best_index, ..RankedOption::default() }];
         }
         let mut ranked: Vec<RankedOption> = Vec::with_capacity(top.len());
         let mut i = 1;
-        self.debug(2, "timing-optimized options".into());
+        self.debug(2, |_| "timing-optimized options".into());
         for &p in top {
             let Some(slack) = self.evaluate_option(p, i) else { continue };
             ranked.push(RankedOption { option: Some(p), slack, unconstrained: self.nodes[p].slack_rf.is_none(), index: i, ..RankedOption::default() });
@@ -1077,10 +1083,9 @@ impl Rebuf<'_> {
         self.sort_ranked(&mut ranked, false);
         match ranked.first() {
             Some(f) => {
-                let line = format!("best option {}", f.index);
-                self.debug(2, line);
+                self.debug(2, |_| format!("best option {}", f.index));
             }
-            None => self.debug(2, "no available option".into()),
+            None => self.debug(2, |_| "no available option".into()),
         }
         ranked.truncate(max_plans);
         ranked
@@ -1211,8 +1216,7 @@ impl Rebuf<'_> {
                     let at = self.loc(node);
                     let junc = junc.unwrap_or_else(|| self.create_junction(lat(li), rat(ri), at));
                     if self.nodes[junc].fanout <= self.probe.fanout_limit {
-                        let line = format!("{:level$}{}{}", "", if rewrote { "(rewritten) " } else { "" }, self.to_string(junc));
-                        self.debug(3, line);
+                        self.debug(3, |s| format!("{:level$}{}{}", "", if rewrote { "(rewritten) " } else { "" }, s.to_string(junc)));
                         best_cap = self.nodes[junc].cap;
                         opts.push(junc);
                     }
@@ -1233,8 +1237,7 @@ impl Rebuf<'_> {
                 opts
             }
             Kind::Load { .. } => {
-                let line = format!("{:level$}{}", "", self.to_string(node));
-                self.debug(3, line);
+                self.debug(3, |s| format!("{:level$}{}", "", s.to_string(node)));
                 vec![node]
             }
         }
@@ -1255,8 +1258,7 @@ impl Rebuf<'_> {
     fn insert_assured(&mut self, opts: &mut Vec<usize>, assured: usize, level: usize) {
         let c = self.nodes[assured].cap;
         let at = opts.iter().position(|&o| self.nodes[o].cap >= c).unwrap_or(opts.len());
-        let line = format!("{:level$}assured fixup: {}", "", self.to_string(assured));
-        self.debug(3, line);
+        self.debug(3, |s| format!("{:level$}assured fixup: {}", "", s.to_string(assured)));
         opts.insert(at, assured);
     }
 
@@ -1286,8 +1288,7 @@ impl Rebuf<'_> {
                 }
                 if keep {
                     new_opts.push(opt);
-                    let line = format!("{:level$}{}", "", me.to_string(opt));
-                    me.debug(3, line);
+                    me.debug(3, |s| format!("{:level$}{}", "", s.to_string(opt)));
                     if !*assured_satisfied && me.fits_envelope(opt, envelope.as_ref().expect("area mode")) {
                         *assured_satisfied = true;
                     }
@@ -1331,8 +1332,7 @@ impl Rebuf<'_> {
                 if !assured_satisfied && self.fits_envelope(z, envelope.as_ref().expect("area mode")) {
                     assured_satisfied = true;
                 }
-                let line = format!("{:level$}buffer {} load {} delay {}: {}", "", self.ctx.sizes[size].cell, self.ctx.cap_str(self.nodes[lo].cap), self.ctx.delay(load_opt_delay.to_secs()), self.to_string(z));
-                self.debug(3, line);
+                self.debug(3, |s| format!("{:level$}buffer {} load {} delay {}: {}", "", s.ctx.sizes[size].cell, s.ctx.cap_str(s.nodes[lo].cap), s.ctx.delay(load_opt_delay.to_secs()), s.to_string(z)));
                 new_opts.push(z);
             }
         }
@@ -1405,7 +1405,7 @@ impl Rebuf<'_> {
         let (mut best_slack_option, mut best_area_option) = (None, None);
         let (mut best_slack_index, mut best_area_index) = (0, 0);
         let mut i = 1;
-        self.debug(2, "area-optimized options".into());
+        self.debug(2, |_| "area-optimized options".into());
         for p in top {
             let Some(slack) = self.evaluate_option(p, i) else { continue };
             let unconstrained = self.nodes[p].slack_rf.is_none();
@@ -1422,14 +1422,14 @@ impl Rebuf<'_> {
             i += 1;
         }
         if best_area_option.is_some() {
-            self.debug(2, format!("best option {best_area_index} (area optimized)"));
+            self.debug(2, |_| format!("best option {best_area_index} (area optimized)"));
             return best_area_option;
         }
         if best_slack_option.is_some() {
-            self.debug(2, format!("best option {best_slack_index} (closest to meeting timing target)"));
+            self.debug(2, |_| format!("best option {best_slack_index} (closest to meeting timing target)"));
             return best_slack_option;
         }
-        self.debug(2, "no available option".into());
+        self.debug(2, |_| "no available option".into());
         None
     }
 
@@ -1444,7 +1444,7 @@ impl Rebuf<'_> {
         let mut best_slack_option: Option<usize> = None;
         let mut best_slack_index = 0;
         let mut i = 1;
-        self.debug(2, "area-optimized options".into());
+        self.debug(2, |_| "area-optimized options".into());
         for p in top {
             let Some(slack) = self.evaluate_option(p, i) else { continue };
             let unconstrained = self.nodes[p].slack_rf.is_none();
@@ -1462,16 +1462,15 @@ impl Rebuf<'_> {
         }
         self.sort_ranked(&mut ranked, true);
         if ranked.first().is_some_and(|o| o.meets_target) {
-            let line = format!("best option {} (area optimized)", ranked[0].index);
-            self.debug(2, line);
+            self.debug(2, |_| format!("best option {} (area optimized)", ranked[0].index));
             ranked.truncate(max_plans);
             return ranked;
         }
         if let Some(b) = best_slack_option {
-            self.debug(2, format!("best option {best_slack_index} (closest to meeting timing target)"));
+            self.debug(2, |_| format!("best option {best_slack_index} (closest to meeting timing target)"));
             return vec![RankedOption { option: Some(b), slack: best_slack, unconstrained: self.nodes[b].slack_rf.is_none(), index: best_slack_index, ..RankedOption::default() }];
         }
-        self.debug(2, "no available option".into());
+        self.debug(2, |_| "no available option".into());
         Vec::new()
     }
 
@@ -1871,11 +1870,9 @@ impl Rebuf<'_> {
                     }
                 }
                 self.prune_cap_vs_area(&mut opts);
-                let line = format!("{:level$}junction: {} options", "", opts.len());
-                self.debug(3, line);
+                self.debug(3, |_| format!("{:level$}junction: {} options", "", opts.len()));
                 for &o in &opts {
-                    let line = format!("{:level$} - {}", "", self.to_string(o));
-                    self.debug(3, line);
+                    self.debug(3, |s| format!("{:level$} - {}", "", s.to_string(o)));
                 }
                 let assured_found = opts.iter().any(|&o| self.fits_envelope(o, &envelope));
                 if !assured_found && assured_fallback.is_none() {
@@ -1892,8 +1889,7 @@ impl Rebuf<'_> {
                 opts
             }
             Kind::Load { .. } => {
-                let line = format!("{:level$}{}", "", self.to_string(node));
-                self.debug(3, line);
+                self.debug(3, |s| format!("{:level$}{}", "", s.to_string(node)));
                 vec![node]
             }
         }
