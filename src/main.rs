@@ -15,13 +15,12 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 use vyges_rsz::job::run;
 
-/// The reference ships a tuned allocator (tcmalloc, linked by its Bazel build), not the system
-/// one; repair_design allocates and frees per decision and frees its whole timer state at the
-/// end, so the allocator is part of what is compared. See Cargo.toml for the pin. Not when this
-/// file is compiled into the library as `cli_main` for the suite: its binaries set their own.
+// On Linux the whole binary (Rust, C and C++) allocates through TCMalloc, as the reference does: naming
+// the crate links it in place of `malloc` and `operator new`. See Cargo.toml for the pin.
+// Not when this file is built into the library as `cli_main` (feature `suite`): the suite's binaries link
+// it themselves.
 #[cfg(not(feature = "suite"))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+extern crate vyges_tcmalloc_lib;
 
 const USAGE: &str = "\
 vyges physical rsz — electrical repair of a placed design: repeaters along each net's Steiner
