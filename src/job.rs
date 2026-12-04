@@ -559,6 +559,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
         .map(|a| a.iter().filter_map(|x| Some((x["clock"].as_str()?.to_string(), x["pin"].as_str()?.to_string(), x["delay"].as_f64()? as f32))).collect())
         .unwrap_or_default();
     let mut virtual_cts_report: Option<Value> = None;
+    let mut clock_nets_report: Option<Value> = None;
     // `global_route`: the router's result (its routes, and the parasitics
     // `estimate_parasitics -global_routing` builds from them); `gr_estimated` when that estimate is
     // the one in force (`estimated` stays for the placement estimate's).
@@ -1308,6 +1309,21 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         break;
                     }
                 }
+            }
+            // `GlobalRouter::initClockNets` (global placement's routability mode, when its router is
+            // set up): with a library read, every net the clocks reach (`dbSta::findClkNets`) becomes
+            // a CLOCK net IN the database, so the type is there for whatever runs next. A virtual
+            // clock has no source pins and reaches none.
+            "init_clock_nets" => {
+                let sources: Vec<String> = sdc.as_ref().map(|s| s.clocks.iter().filter(|c| !c.is_virtual()).flat_map(|c| c.sources.iter().cloned()).collect()).unwrap_or_default();
+                let mut nets = BTreeSet::new();
+                if libs.default_library().is_some() && !sources.is_empty() {
+                    nets = vyges_est::clk_network::find_clk_nets(&db, &liberty, &sources).map_err(|e| e.to_string())?;
+                }
+                for n in &nets {
+                    db.net_set_sig_type(n, "CLOCK").map_err(|e| e.to_string())?;
+                }
+                clock_nets_report = Some(json!(nets.len()));
             }
             // `Resizer::resizeSlackPreamble` (global placement's timing-driven mode, at its start):
             // `findMaxWireLength1(issue_error = true)` — a warning per corner whose wire signal
@@ -2081,6 +2097,9 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
     }
     if let Some(v) = virtual_cts_report {
         report["virtual_cts"] = v;
+    }
+    if let Some(v) = clock_nets_report {
+        report["clock_nets"] = v;
     }
     if !repair_progress.is_empty() {
         report["repair_design_progress"] = json!(repair_progress);
