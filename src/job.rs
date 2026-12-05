@@ -1106,7 +1106,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     Some(s) => sdc_env(s, &libs, &netlist_for_env)?,
                     None => vyges_sta::graph::SdcEnv::default(),
                 };
-                env.constants = constants.clone();
+                env.constants = constants.clone().into();
                 let dbu = db.tech_get_db_units_per_micron();
                 let core = (db.block_get_core_area_x_min(), db.block_get_core_area_y_min(), db.block_get_core_area_x_max(), db.block_get_core_area_y_max());
                 let core = (core != (0, 0, 0, 0)).then_some(core);
@@ -1291,7 +1291,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     Some(s) => sdc_env(s, &libs, &netlist)?,
                     None => vyges_sta::graph::SdcEnv::default(),
                 };
-                env.constants = constants.clone();
+                env.constants = constants.clone().into();
                 let dbu = db.tech_get_db_units_per_micron();
                 let core = (db.block_get_core_area_x_min(), db.block_get_core_area_y_min(), db.block_get_core_area_x_max(), db.block_get_core_area_y_max());
                 let core = (core != (0, 0, 0, 0)).then_some(core);
@@ -1368,7 +1368,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         let netlist = vyges_grt::timer::netlist(&db);
                         let mpins = master_pins(&db)?;
                         let mut env = sdc_env(s, &libs, &netlist)?;
-                        env.constants = crate::env::sim_constants_sdc(&db, &liberty, Some(s))?;
+                        env.constants = crate::env::sim_constants_sdc(&db, &liberty, Some(s))?.into();
                         let g = repair_design::timer_graph(&libs, 0, &netlist, &env, &mpins).map_err(|e| e.message().to_string())?;
                         let info = net_info(&db, &netlist)?;
                         for c in &ssdc.clocks {
@@ -1555,7 +1555,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     s
                 };
                 let mut env = sdc_env(s, &libs, &netlist)?;
-                env.constants = constants.clone();
+                env.constants = constants.clone().into();
                 env.derates = derates;
                 // `-skip_crpr` (Resizer.tcl `repair_timing`): `sta::set_crpr_enabled 0` for the
                 // repair; the timer's next command starts from the entry setting again.

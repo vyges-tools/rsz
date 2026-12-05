@@ -530,7 +530,7 @@ fn sdc_on_pins(sdc: &vyges_sta::graph::SdcEnv, nl: &Netlist, master_pins: &HashM
         port_pin_cap: on(&sdc.port_pin_cap, &pins),
         input_slew: on(&sdc.input_slew, &pins),
         input_drive: on(&sdc.input_drive, &pins),
-        constants: on(&sdc.constants, &pins),
+        constants: on(&sdc.constants, &pins).into(),
         sim_transitions: on(&sdc.sim_transitions, &pins),
         clock_slews: sdc.clock_slews.clone(),
     }
