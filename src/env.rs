@@ -215,52 +215,59 @@ fn parasitics_scenes(db: &Db, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liber
 /// between the two — a netlist edit is replayed by the command that made it, not read back.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], propagated: bool, alpha: f32, scenes: usize, port_caps: &PortCaps) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::All(propagated), alpha, scenes, port_caps, None, &NO_CONSTRAINTS)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::All(propagated), alpha, scenes, port_caps, None, &NO_CONSTRAINTS).map(SceneParasitics::into_scenes)
 }
 
 /// [`estimate_state`] with propagation read per clock (`clocks`, est 8e440c9).
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state_per_clock(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], clocks: &vyges_est::placement::Clocks, alpha: f32, scenes: usize, port_caps: &PortCaps) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, None, &NO_CONSTRAINTS)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, None, &NO_CONSTRAINTS).map(SceneParasitics::into_scenes)
 }
 
 /// [`estimate_state_per_clock`] under the SDC's constraint values ([`sdc_constraints`]): the nets
 /// whose driver they make constant get no network (`isSkipPin`).
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state_per_clock_sdc(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], clocks: &vyges_est::placement::Clocks, alpha: f32, scenes: usize, port_caps: &PortCaps, constraints: &vyges_est::sim::Constraints) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, None, constraints)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, None, constraints).map(SceneParasitics::into_scenes)
 }
 
 /// [`estimate_state`] with `held`: the clock nets and constant pins of `db` as it is now, when the
 /// caller has them; a `seen` design is a different one, so they are not used for it.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state_held(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], propagated: bool, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::All(propagated), alpha, scenes, port_caps, held, &NO_CONSTRAINTS)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::All(propagated), alpha, scenes, port_caps, held, &NO_CONSTRAINTS).map(SceneParasitics::into_scenes)
 }
 
 /// [`estimate_state_held`] with propagation read per clock (`clocks`, est 8e440c9).
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state_held_per_clock(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], clocks: &vyges_est::placement::Clocks, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, held, &NO_CONSTRAINTS)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, held, &NO_CONSTRAINTS).map(SceneParasitics::into_scenes)
+}
+
+/// [`estimate_state_held_per_clock_sdc`] with each scene's map as the estimate made it: scenes of one
+/// wire RC share theirs, with no copy per scene.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_state_scenes(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], clocks: &vyges_est::placement::Clocks, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>, constraints: &vyges_est::sim::Constraints) -> Result<SceneParasitics, String> {
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, held, constraints)
 }
 
 /// [`estimate_state_held_per_clock`] under the SDC's constraint values: `held` (when used) was made
 /// under them; a `seen` design's skips are made under them too.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_state_held_per_clock_sdc(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], clocks: &vyges_est::placement::Clocks, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>, constraints: &vyges_est::sim::Constraints) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
-    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, held, constraints)
+    state_held(db, seen, netlist, rc, liberty, clock_sources, Propagation::PerClock(clocks), alpha, scenes, port_caps, held, constraints).map(SceneParasitics::into_scenes)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn state_held(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], propagation: Propagation<'_>, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>, constraints: &vyges_est::sim::Constraints) -> Result<Vec<HashMap<String, NetParasitics>>, String> {
+fn state_held(db: &Db, seen: Option<&str>, netlist: &vyges_sta::netlist::Netlist, rc: &vyges_est::rc::Rc, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], propagation: Propagation<'_>, alpha: f32, scenes: usize, port_caps: &PortCaps, held: Option<&vyges_est::placement::Skips>, constraints: &vyges_est::sim::Constraints) -> Result<SceneParasitics, String> {
     match seen {
-        None => parasitics_held(db, rc, liberty, clock_sources, propagation, alpha, scenes, port_caps, held, constraints),
+        None => parasitics_scenes(db, rc, liberty, clock_sources, propagation, alpha, scenes, port_caps, held, constraints),
         Some(path) => {
             let seen = Db::open(path).map_err(|e| format!("{path}: {e}"))?;
             if &vyges_grt::timer::netlist(&seen) != netlist {
                 return Err("the netlist was edited between estimate_parasitics and this command by a step the job does not carry: not modelled".into());
             }
-            parasitics_held(&seen, rc, liberty, clock_sources, propagation, alpha, scenes, port_caps, None, constraints)
+            parasitics_scenes(&seen, rc, liberty, clock_sources, propagation, alpha, scenes, port_caps, None, constraints)
         }
     }
 }
@@ -446,6 +453,20 @@ pub fn constant_values_sdc(db: &Db, liberty: &vyges_est::liberty::LibertyClocks,
 /// [`constant_values_sdc`] keyed as the timer names pins ([`constants_by_name`]).
 pub fn sim_constants_sdc(db: &Db, liberty: &vyges_est::liberty::LibertyClocks, sdc: Option<&vyges_loom::sdc::Sdc>) -> Result<HashMap<String, bool>, String> {
     Ok(constants_by_name(constant_values_sdc(db, liberty, sdc)?))
+}
+
+/// [`constant_values_sdc`] with [`constants_off_clock_networks`] checked, the design read once for
+/// both simulations. `constraints` is [`sdc_constraints`] of the SDC.
+pub fn constant_values_checked(db: &Db, liberty: &vyges_est::liberty::LibertyClocks, clock_sources: &[String], constraints: &vyges_est::sim::Constraints) -> Result<BTreeMap<vyges_est::sim::Pin, bool>, String> {
+    if constraints.case.is_empty() && constraints.logic.is_empty() {
+        return constant_values(db, liberty);
+    }
+    let (without, with) = vyges_est::sim::constant_pins_without_and_with(db, liberty, constraints).map_err(|e| format!("constant propagation: {e}"))?;
+    if !clock_sources.is_empty() {
+        let clock_nets = vyges_est::clk_network::find_clk_nets(db, liberty, clock_sources).map_err(|e| e.to_string())?;
+        constants_off_clock_networks_given(db, &clock_nets, constraints, &with, &without)?;
+    }
+    Ok(with)
 }
 
 /// The pins the SDC's constraint values make constant beyond the design's own (`with` against

@@ -104,6 +104,22 @@ impl SceneParasitics {
         }
     }
 
+    /// A diagnostic: how many nets read otherwise here than in `fresh`, scene by scene, and the first
+    /// of them (`VYGCARRIED|scene|nets|only here|only fresh|different|names`).
+    pub fn report_against(&self, fresh: &SceneParasitics) {
+        for k in 0..self.len().min(fresh.len()) {
+            let (a, b) = (self.scene(k), fresh.scene(k));
+            let mut here: Vec<&String> = a.keys().filter(|n| !b.contains_key(*n)).collect();
+            let mut there: Vec<&String> = b.keys().filter(|n| !a.contains_key(*n)).collect();
+            let mut other: Vec<&String> = a.iter().filter(|(n, p)| b.get(*n).is_some_and(|q| q != *p)).map(|(n, _)| n).collect();
+            for v in [&mut here, &mut there, &mut other] {
+                v.sort();
+            }
+            let first: Vec<String> = [&here, &there, &other].iter().map(|v| v.iter().take(5).map(|n| n.as_str()).collect::<Vec<_>>().join(",")).collect();
+            eprintln!("VYGCARRIED|{k}|{}|{}|{}|{}|{}", a.len(), here.len(), there.len(), other.len(), first.join(";"));
+        }
+    }
+
     /// Scene `k`'s map, taken (copied when another scene shares it, so that one keeps it).
     pub fn take_scene(&mut self, k: usize) -> NetMap {
         let s = self.slot[k];

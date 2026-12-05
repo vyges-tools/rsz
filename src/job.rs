@@ -507,7 +507,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
     let mut outcome: Option<Result<repair_design::Outcome, Stop>> = None;
     // The estimator's per-net state after an edit made inside its incremental guard (buffer_ports):
     // a later repair starts from it rather than from a fresh estimate.
-    let mut carried: Option<Vec<HashMap<String, NetParasitics>>> = None;
+    let mut carried: Option<crate::scene_parasitics::SceneParasitics> = None;
     let mut buffered: Vec<buffer_ports::Outcome> = Vec::new();
     // `remove_buffers`: each run's outcome.
     let mut removals: Vec<crate::remove_buffers::Outcome> = Vec::new();
@@ -977,9 +977,9 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         let mut est_rc = estimate_rc.clone().expect("estimated");
                         est_rc.sort_clk_and_signal_layers();
                         let caps = port_caps_at(estimate_sdc.as_deref(), sdc.as_ref(), &libs, &netlist)?;
-                        crate::env::estimate_state_per_clock_sdc(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, &constraints)?
+                        crate::env::estimate_state_scenes(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, None, &constraints)?
                     }
-                    (None, false) => vec![HashMap::new(); libs.scene_count()],
+                    (None, false) => vec![HashMap::new(); libs.scene_count()].into(),
                 };
                 let info = net_info(&db, &netlist)?;
                 let estimating = estimated && !no_signal_cap(&db, &rc);
@@ -988,7 +988,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 let port_caps = port_caps_at(step["sdc"].as_str(), sdc.as_ref(), &libs, &netlist)?;
                 let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, sdc_pins: sdc.as_ref().map(sdc_cap_pins).unwrap_or_default(), ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
                 let r = buffer_ports::buffer_ports(&mut design, &o, &weakest);
-                let parasitics = std::mem::take(&mut design.parasitics).into_scenes();
+                let parasitics = std::mem::take(&mut design.parasitics);
                 match r {
                     Ok(b) => buffered.push(b),
                     Err(Stop::Refused { msg, .. }) => return Err(format!("{msg} (not modelled)")),
@@ -1043,8 +1043,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 // under the SDC's `set_case_analysis` / `set_logic_*` (`Sta::isConstant`).
                 let constraints = sdc.as_ref().map(|s| crate::env::sdc_constraints(s, &db)).transpose()?.unwrap_or_default();
                 crate::stage("rd:netlist");
-                let constant_values = crate::env::constant_values_sdc(&db, &liberty, sdc.as_ref())?;
-                crate::env::constants_off_clock_networks(&db, &liberty, &clock_sources, &constraints, &constant_values)?;
+                let constant_values = crate::env::constant_values_checked(&db, &liberty, &clock_sources, &constraints)?;
                 crate::stage("rd:constants");
                 let held = {
                     let timing = vyges_est::placement::Timing { liberty: Some(&liberty), clock_sources: clock_sources.clone(), propagated: false };
@@ -1066,14 +1065,14 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                                 (net.clone(), p)
                             })
                             .collect();
-                        vec![map]
+                        vec![map].into()
                     }
                     // The estimate runs at the alpha in force when estimate_parasitics did.
                     None => {
                         let mut est_rc = estimate_rc.clone().expect("estimated");
                         est_rc.sort_clk_and_signal_layers();
                         let caps = port_caps_at(estimate_sdc.as_deref(), sdc.as_ref(), &libs, &netlist)?;
-                        crate::env::estimate_state_held_per_clock_sdc(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, held.as_ref(), &constraints)?
+                        crate::env::estimate_state_scenes(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, held.as_ref(), &constraints)?
                     }
                 };
                 crate::stage("rd:estimate_parasitics");
@@ -1114,7 +1113,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 if let Some(path) = job["dcalc_trace"].as_str() {
                     let mut g = crate::repair_design::timer_graph(&libs, 0, &netlist, &env, &mpins).map_err(|e| e.message().to_string())?;
                     let mut lines = Vec::new();
-                    g.find_delays(&parasitics[0], Some(&mut lines))?;
+                    g.find_delays(parasitics.scene(0), Some(&mut lines))?;
                     std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?;
                 }
                 let port_caps = env.port_pin_cap.clone();
@@ -1136,6 +1135,15 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 crate::stage("rd:env");
                 let r = repair_design::repair_design(&inputs, &mut design, &a, &mut trace);
                 crate::stage("rd:order_back");
+                // The estimator lives on past the repair (`findResizeSlacks` holds one incremental guard
+                // over it and `fullyRebuffer`; the Tcl commands share the one estimator): its nets as
+                // the repair's last `updateParasitics` left them are what the next step reads.
+                if estimated && r.is_ok() {
+                    // the end of `repairDesign`'s driver loop: every net the edits left invalid
+                    crate::design::Design::update_parasitics(&mut design)?;
+                    crate::stage("rd:update_parasitics");
+                    carried = Some(std::mem::take(&mut design.parasitics));
+                }
                 // `RepairDesign::printProgress` (not verbose): the header, row 0, the final row and
                 // the closing rule — area growth against the design area when the repair started.
                 // Reported for gpl's reweight (`-vyges_resize_slack`), which prints it.
@@ -1230,7 +1238,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     Some(p) => p,
                     None => {
                         let caps = port_caps_at(estimate_sdc.as_deref(), sdc.as_ref(), &libs, &netlist)?;
-                        crate::env::estimate_state_per_clock_sdc(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, &constraints)?
+                        crate::env::estimate_state_scenes(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, None, &constraints)?
                     }
                 };
                 let wire_rc: Vec<crate::buffered_net::WireRc> = (0..libs.scene_count())
@@ -1259,8 +1267,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         lines.push(json!({ "code": "RSZ-0058", "severity": "info", "message": format!("Using max wire length {:.0}um.", max_wire_length / 1e-6) }));
                     }
                 }
-                let constant_values = crate::env::constant_values_sdc(&db, &liberty, sdc.as_ref())?;
-                crate::env::constants_off_clock_networks(&db, &liberty, &clock_sources, &constraints, &constant_values)?;
+                let constant_values = crate::env::constant_values_checked(&db, &liberty, &clock_sources, &constraints)?;
                 let constants = crate::env::constants_by_name(constant_values);
                 let info = net_info(&db, &netlist)?;
                 let mut env = match &sdc {
@@ -1295,7 +1302,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 let order = |p: &str| ids.get(p).copied().unwrap_or(u64::MAX);
                 let r = repair_design::repair_clk_nets(&inputs, &mut design, &clk_buffers, &clocks, &order, max_wire_length, &mut trace);
                 if estimated {
-                    carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                    carried = Some(std::mem::take(&mut design.parasitics));
                 }
                 match r {
                     Ok(o) => {
@@ -1462,11 +1469,30 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 let netlist = vyges_grt::timer::netlist(&db);
                 let constraints = crate::env::sdc_constraints(s, &db)?;
                 let clock_sources: Vec<String> = s.clocks.iter().filter(|c| !c.is_virtual()).flat_map(|c| c.sources.iter().cloned()).collect();
-                let constant_values = crate::env::constant_values_sdc(&db, &liberty, Some(s))?;
-                crate::env::constants_off_clock_networks(&db, &liberty, &clock_sources, &constraints, &constant_values)?;
+                let constant_values = crate::env::constant_values_checked(&db, &liberty, &clock_sources, &constraints)?;
+                // `isSkipPin`'s clock nets and constants for the nets the rebuffering estimates, from the
+                // simulation just made (nothing edits the design before it).
+                let held = match &fr {
+                    Some(_) if cmd == "fully_rebuffer" && estimated => {
+                        let timing = vyges_est::placement::Timing { liberty: Some(&liberty), clock_sources: clock_sources.clone(), propagated: propagated || sdc_propagated };
+                        Some(vyges_est::placement::skips_with_constants(&db, &timing, &constant_values)?)
+                    }
+                    _ => None,
+                };
                 let constants = crate::env::constants_by_name(constant_values);
+                crate::stage("rt:constants");
                 let parasitics = match carried.take() {
-                    Some(p) => p,
+                    Some(p) => {
+                        // A check: the state handed on against every net estimated on the design as it is.
+                        if estimated && std::env::var_os("VYGES_RSZ_CHECK_CARRIED").is_some() {
+                            let mut est_rc = estimate_rc.clone().expect("estimated");
+                            est_rc.sort_clk_and_signal_layers();
+                            let caps = port_caps_at(estimate_sdc.as_deref(), sdc.as_ref(), &libs, &netlist)?;
+                            let fresh = crate::env::estimate_state_scenes(&db, None, &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, None, &constraints)?;
+                            p.report_against(&fresh);
+                        }
+                        p
+                    }
                     None if gr_estimated => {
                         // `estimateGlobalRouteRC`: one scene (checked at global_route).
                         let caps = port_caps_at(None, sdc.as_ref(), &libs, &netlist)?;
@@ -1488,15 +1514,16 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                             let text: String = nets.iter().map(|(n, p)| format!("{n} {:e} {} {}\n", p.network.node_caps.iter().map(|&c| f64::from(c)).sum::<f64>(), p.network.node_caps.len(), p.network.resistors.len())).collect();
                             std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
                         }
-                        vec![map]
+                        vec![map].into()
                     }
                     None => {
                         let mut est_rc = estimate_rc.clone().expect("estimated");
                         est_rc.sort_clk_and_signal_layers();
                         let caps = port_caps_at(estimate_sdc.as_deref(), sdc.as_ref(), &libs, &netlist)?;
-                        crate::env::estimate_state_per_clock_sdc(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, &constraints)?
+                        crate::env::estimate_state_scenes(&db, estimate_db.as_deref(), &netlist, &est_rc, &liberty, &clock_sources, &crate::env::est_clocks(sdc.as_ref(), estimate_propagated), estimate_alpha, libs.scene_count(), &caps, None, &constraints)?
                     }
                 };
+                crate::stage("rt:parasitics");
                 // `set_timing_derate` (no objects) onto the graph, as the timer's own reader puts
                 // it (`constraints_with`); the search's constraints are read without it.
                 let derates = vyges_sta::load::timing_derates(&s.derates)?;
@@ -1536,10 +1563,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 // job's `dcalc_trace` writes it.
                 if let Ok(path) = std::env::var("VYGES_RSZ_DCALC_TRACE") {
                     let mut lines = Vec::new();
-                    g.find_delays(&parasitics[0], Some(&mut lines))?;
+                    g.find_delays(parasitics.scene(0), Some(&mut lines))?;
                     std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?;
                 } else if timed_first {
-                    g.find_delays(&parasitics[0], None)?;
+                    g.find_delays(parasitics.scene(0), None)?;
                 }
                 // The repair searches the constraints the timer reports on (one `Sta` per run):
                 // the mode's reading — both clock uncertainties, clock groups, false, multicycle
@@ -1591,7 +1618,8 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                 // point's slack the least over the scenes (`Sta::slack` over every path).
                 let (ends, starts) = if timed_first && libs.scene_count() > 1 {
                     let mut per_scene = Vec::new();
-                    for (k, par) in parasitics.iter().enumerate().take(libs.scene_count()) {
+                    for k in 0..libs.scene_count().min(parasitics.len()) {
+                        let par = parasitics.scene(k);
                         let mut gk = repair_design::timer_graph(&libs, k, &netlist, &env, &mpins).map_err(|e| e.message().to_string())?;
                         let ck = crate::timing::clock_pins(&gk, &clock_sources);
                         if !ideal_sources.is_empty() {
@@ -1777,7 +1805,9 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     };
                     drop(search);
                     drop(g);
+                    crate::stage("rt:graph_and_preamble");
                     let info = net_info(&db, &netlist)?;
+                    crate::stage("rt:net_info");
                     // Global-route parasitics are estimated whatever the wire RC says.
                     let estimating = gr_estimated || !no_signal_cap(&db, &rc);
                     // `IncrementalParasiticsGuard` on a global-route source: the router alive over
@@ -1798,6 +1828,10 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     let port_caps = env.port_pin_cap.clone();
                     let sdc_nets: BTreeSet<String> = s.env.iter().filter(|e| e.cmd == "set_load" && e.accessor == "get_nets").flat_map(|e| e.objects.iter().cloned()).collect();
                     let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, propagated: clock_propagated, sdc_nets, sdc_pins: sdc_cap_pins(s), gr, ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
+                    if let Some(skips) = held {
+                        design.hold_skips(skips)?;
+                    }
+                    crate::stage("rt:design");
                     if recover {
                         // `Resizer::recoverPower`: `resizePreamble`, then `RecoverPower::recoverPower`.
                         let max_area = match a.max_utilization.as_deref() {
@@ -1812,7 +1846,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         };
                         let pa = crate::repair_setup::PowerArgs { percent: a.recover_power_percent as f32, verbose: a.verbose, max_area };
                         let r = crate::repair_setup::recover_power(&ctx, &mut design, &pa);
-                        carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                        carried = Some(std::mem::take(&mut design.parasitics));
                         let o = match r {
                             Ok(o) => o,
                             Err(Stop::Refused { msg, .. }) => {
@@ -1878,7 +1912,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         };
                         let hctx = crate::repair_hold::HoldCtx { libs: &libs, masters: &m, site_heights: &site_heights, dont_use: &dont_use, tgt_slews, time_scale, debug: &debug_levels };
                         let r = crate::repair_setup::repair_hold(&ctx, &hctx, &mut design, &ha);
-                        carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                        carried = Some(std::mem::take(&mut design.parasitics));
                         let o = match r {
                             Ok(o) => o,
                             Err(Stop::Refused { msg, .. }) => {
@@ -1910,7 +1944,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     }
                     if cmd == "resize_slacks" {
                         let r = crate::repair_setup::resize_slacks(&ctx, &mut design, &a);
-                        carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                        carried = Some(std::mem::take(&mut design.parasitics));
                         let slacks = match r {
                             Ok((m, levels)) => {
                                 sta_levels = Some(levels);
@@ -1941,7 +1975,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         } else {
                             crate::repair_setup::fully_rebuffer(&ctx, &mut design, &a, user_pin)
                         };
-                        carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                        carried = Some(std::mem::take(&mut design.parasitics));
                         let o = match r {
                             Ok(o) => o,
                             Err(Stop::Refused { msg, .. }) => {
@@ -1963,7 +1997,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         continue;
                     }
                     let r = crate::repair_setup::repair_setup(&ctx, &mut design, &a);
-                    carried = Some(std::mem::take(&mut design.parasitics).into_scenes());
+                    carried = Some(std::mem::take(&mut design.parasitics));
                     let o = match r {
                         Ok(o) => o,
                         Err(Stop::Refused { msg, .. }) if measured => {

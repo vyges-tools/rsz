@@ -1578,7 +1578,10 @@ pub fn resize_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) -
 pub fn fully_rebuffer_with_slacks(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args, user_pin: Option<&str>) -> Result<(Outcome, BTreeMap<String, f32>), Stop> {
     Repair::held(ctx, design, args, |r| {
         r.fully_rebuffer(user_pin)?;
-        resize_slacks_on(r)
+        crate::stage("rt:fully_rebuffer");
+        let slacks = resize_slacks_on(r);
+        crate::stage("rt:slacks");
+        slacks
     })
 }
 
