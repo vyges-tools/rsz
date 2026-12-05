@@ -2564,15 +2564,42 @@ pub fn grt_flutes(xs: &[i32], ys: &[i32], s: &[usize], acc: i32) -> vyges_grt::R
 /// the nets `repairDriver` passes over (dont_touch, connected by abutment).
 pub fn net_info(db: &Db, nl: &vyges_sta::netlist::Netlist) -> Result<NetInfo, String> {
     let mut info = NetInfo::default();
+    // Every instance's terminal ids and flags in one call: one lookup by name per instance, where
+    // `iterm_id` made two per terminal. The ids come in each master's pin order.
+    let names: Vec<String> = nl.insts.iter().map(|i| i.0.clone()).collect();
+    let terms = db.insts_terminals(&names);
+    let mut master_pins: HashMap<&str, HashMap<String, usize>> = HashMap::new();
+    for (k, inst) in nl.insts.iter().enumerate() {
+        let Some(t) = &terms[k] else { continue };
+        let pins = master_pins.entry(inst.1.as_str()).or_insert_with(|| db.master_get_m_terms(&inst.1).into_iter().enumerate().map(|(i, p)| (p, i)).collect());
+        if pins.len() != t.ids.len() {
+            return Err(format!("{}: {} terminals for the {} pins of {}", inst.0, t.ids.len(), pins.len(), inst.1));
+        }
+        if t.dont_touch {
+            info.dont_touch_insts.insert(inst.0.clone());
+        }
+        if t.fixed {
+            info.fixed_insts.insert(inst.0.clone());
+        }
+    }
+    info.pin_id.reserve(nl.nets.iter().map(|n| n.pins.len()).sum());
     for net in &nl.nets {
         for c in &net.pins {
             let name = nl.pin_name(c);
             let id = match c {
-                vyges_sta::netlist::Conn::Inst(i, pin) => u64::from(db.iterm_id(&nl.insts[*i].0, pin).map_err(|e| e.to_string())?) << 1,
+                vyges_sta::netlist::Conn::Inst(i, pin) => {
+                    let (inst, cell) = (&nl.insts[*i].0, &nl.insts[*i].1);
+                    let t = terms[*i].as_ref().ok_or_else(|| format!("no instance named {inst}"))?;
+                    let at = master_pins.get(cell.as_str()).and_then(|p| p.get(pin)).ok_or_else(|| format!("no terminal {pin} on {inst}"))?;
+                    u64::from(t.ids[*at]) << 1
+                }
                 vyges_sta::netlist::Conn::Port(_) => (u64::from(db.bterm_id(&name).map_err(|e| e.to_string())?) << 1) | 1,
             };
             info.pin_id.insert(name, id);
         }
+    }
+    crate::stage("ni:pin_ids");
+    for net in &nl.nets {
         if db.net_is_do_not_touch(&net.name) {
             info.dont_touch.insert(net.name.clone());
         }
@@ -2583,8 +2610,7 @@ pub fn net_info(db: &Db, nl: &vyges_sta::netlist::Netlist) -> Result<NetInfo, St
             info.unplaced_sig_type.insert(net.name.clone());
         }
     }
-    info.dont_touch_insts = nl.insts.iter().map(|i| &**i).filter(|(i, _)| db.inst_is_do_not_touch(i)).map(|(i, _)| i.clone()).collect();
-    info.fixed_insts = nl.insts.iter().map(|i| &**i).filter(|(i, _)| db.inst_is_fixed(i)).map(|(i, _)| i.clone()).collect();
+    crate::stage("ni:net_flags");
     Ok(info)
 }
 
@@ -2603,15 +2629,31 @@ pub fn master_area(db: &Db, master: &str) -> f64 {
 /// `Resizer::computeDesignArea`: over the block's instances in order, each master's
 /// `width × height` in m² (`dbuToMeters` each side) — 0 for a master that is not core
 /// autoplaceable (`isCoreAutoPlaceable`) — fillers (`CORE SPACER`) left out.
+///
+/// ⚠️ Divergence (a memo the reference does not have): each master's area is looked up once.
+/// The reference reads `inst->getMaster()` and its width and height through pointers; here every
+/// lookup crosses the database interface by name (type, width, height: several calls and strings
+/// per instance), which on a block of millions of instances cost about a minute per run. The sum
+/// is still taken instance by instance, in the block's order, with the same per-master value, so
+/// the result is bit-identical (`tests/design_area.rs`). Replace with a bulk per-instance call if
+/// the database interface gains one.
 pub fn design_area(db: &Db) -> f64 {
+    let mut by_master: HashMap<String, Option<f64>> = HashMap::new();
     let mut area = 0.0f64;
     for inst in db.inst_names() {
         let master = db.inst_master(&inst);
-        let t = db.master_get_type(&master).unwrap_or_default().replace(' ', "_");
-        if t == "CORE_SPACER" {
-            continue;
+        let a = match by_master.get(&master) {
+            Some(a) => *a,
+            None => {
+                let t = db.master_get_type(&master).unwrap_or_default().replace(' ', "_");
+                let a = if t == "CORE_SPACER" { None } else { Some(master_area(db, &master)) };
+                by_master.insert(master, a);
+                a
+            }
+        };
+        if let Some(a) = a {
+            area += a;
         }
-        area += master_area(db, &master);
     }
     area
 }

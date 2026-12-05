@@ -3,7 +3,7 @@
 //! estimates) and its commands (`repair_design`, `buffer_ports`, `repair_timing`,
 //! `fully_rebuffer`, …) run in order over a database, the JSON report built from them. The
 //! `vyges-rsz` command reads a job file and calls [`run`]; an engine that repairs its own design
-//! mid-command calls [`run_owned`].
+//! mid-command calls [`run_owned`] (or [`run_levels`], which keeps the timer's levels out of JSON).
 #![allow(clippy::too_many_lines)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -469,10 +469,30 @@ fn set_dont_use_cells(dont_use: &mut BTreeSet<String>, libs: &[Library], pat: &s
     }
 }
 
+/// The timer's levels a session carries between jobs: each pin's level, by pin name.
+pub type Levels = BTreeMap<String, i32>;
+
 /// [`run`] on a database already open (the steps may still read one over it), handing the
 /// database back as the steps left it — for an engine that runs the resizer on its own design
-/// mid-command (global placement's timing-driven iterations).
+/// mid-command (global placement's timing-driven iterations). The session's levels come from the
+/// job's `sta_levels` and go back in the report's (see [`run_levels`] to keep them out of JSON).
 pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
+    let levels: Option<Levels> = match &job["sta_levels"] {
+        Value::Object(m) => Some(m.iter().filter_map(|(k, v)| v.as_i64().map(|l| (k.clone(), l as i32))).collect()),
+        _ => None,
+    };
+    let (mut report, db, levels) = run_levels(job, db, levels)?;
+    if let Some(l) = levels {
+        report["sta_levels"] = json!(l);
+    }
+    Ok((report, db))
+}
+
+/// [`run_owned`] with the session's levels handed in and back as a map rather than through the
+/// job and the report: a large block carries millions of them, and the JSON round trip copies
+/// them several times per call. `levels` stands for the job's `sta_levels` (which is not read);
+/// the levels the steps left come back in place of the report's.
+pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value, Db, Option<Levels>), String> {
     let mut db = db;
     let mut libs = Libs::default();
     // `Resizer::dont_use_`: one set. Every read_liberty re-adds the liberty dont_use cells of
@@ -548,10 +568,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
     // `sta_levels`: the timer's levels a caller carries from an earlier job (its session), given
     // to each timing step (repair_design included) and returned as the last left them; a
     // repair_design that edits the netlist relevelizes them and hands them on.
-    let mut sta_levels: Option<BTreeMap<String, i32>> = match &job["sta_levels"] {
-        Value::Object(m) => Some(m.iter().filter_map(|(k, v)| v.as_i64().map(|l| (k.clone(), l as i32))).collect()),
-        _ => None,
-    };
+    let mut sta_levels: Option<Levels> = levels;
     // `clock_latencies`: global placement's virtual clock tree for this reweight (`virtual_cts`'s
     // result, set in the timer as `setClockLatency(clk, pin)` before every timing step).
     let virtual_latencies: Vec<(String, String, f32)> = job["clock_latencies"]
@@ -1975,8 +1992,9 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         } else {
                             crate::repair_setup::fully_rebuffer(&ctx, &mut design, &a, user_pin)
                         };
+                        crate::stage("rt:repair_returned");
                         carried = Some(std::mem::take(&mut design.parasitics));
-                        let o = match r {
+                        let mut o = match r {
                             Ok(o) => o,
                             Err(Stop::Refused { msg, .. }) => {
                                 timing_runs.push(json!({ "fully_rebuffer": pin, "lines": lines }));
@@ -1988,17 +2006,21 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                         if let Some(path) = job["timing_trace"].as_str() {
                             std::fs::write(path, o.trace.join("\n") + "\n").map_err(|e| format!("{path}: {e}"))?;
                         }
-                        sta_levels = Some(o.levels.clone());
+                        // moved, not copied: the map holds every pin's level (millions on a large block)
+                        sta_levels = Some(std::mem::take(&mut o.levels));
                         timing_runs.push(json!({ "fully_rebuffer": pin, "lines": o.lines, "inserted": o.inserted, "removed": o.removed }));
                         if let Some(s) = slacks {
                             let order: Vec<Value> = design.db.block_get_nets().into_iter().filter_map(|n| s.get(&n).map(|x| json!({ "net": n, "slack": x }))).collect();
                             timing_runs.push(json!({ "resize_slacks": order }));
                         }
+                        crate::stage("rt:report");
+                        drop(design);
+                        crate::stage("rt:design_dropped");
                         continue;
                     }
                     let r = crate::repair_setup::repair_setup(&ctx, &mut design, &a);
                     carried = Some(std::mem::take(&mut design.parasitics));
-                    let o = match r {
+                    let mut o = match r {
                         Ok(o) => o,
                         Err(Stop::Refused { msg, .. }) if measured => {
                             // A policy without a preamble has nothing to score before the refusal.
@@ -2020,7 +2042,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
                     }
                     // A carried timer (global placement's reweight) keeps the levels the repair left.
                     if sta_levels.is_some() {
-                        sta_levels = Some(o.levels.clone());
+                        sta_levels = Some(std::mem::take(&mut o.levels));
                     }
                     // The preamble's own lines from the repair (the move tracker's capture) print
                     // right after RSZ-0099, before RSZ-0221.
@@ -2135,9 +2157,6 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
     if let Some(p) = slack_preamble {
         report["resize_slack_preamble"] = p;
     }
-    if let Some(l) = sta_levels {
-        report["sta_levels"] = json!(l);
-    }
     if let Some(v) = virtual_cts_report {
         report["virtual_cts"] = v;
     }
@@ -2195,7 +2214,7 @@ pub fn run_owned(job: &Value, db: Db) -> Result<(Value, Db), String> {
             })
             .collect();
     }
-    Ok((report, db))
+    Ok((report, db, sta_levels))
 }
 
 /// The progress table's header and row 0 under a path group (`printProgress` with

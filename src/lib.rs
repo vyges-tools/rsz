@@ -33,6 +33,10 @@ extern crate self as vyges_rsz;
 /// `VYGES_RSZ_STAGES`: a stage boundary on stderr — `VYGSTAGE|name|epoch ms|VmRSS kB|VmHWM kB`,
 /// the high-water mark since the previous boundary (it is reset at each one) — for the top-down
 /// stage table (time and memory per reference stage). Off: one read of a flag set once.
+///
+/// With the allocator's own counters where it has them (TCMalloc, Linux), three more fields:
+/// `|allocated kB|page-heap free kB|unmapped kB` — live data against freed memory the allocator
+/// keeps, which VmRSS cannot tell apart.
 pub fn stage(name: &str) {
     if !prof::enabled() {
         return;
@@ -40,9 +44,22 @@ pub fn stage(name: &str) {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |k: &str| st.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("0").to_string();
-    eprintln!("VYGSTAGE|{name}|{ms}|{}|{}", kb("VmRSS:"), kb("VmHWM:"));
+    eprintln!("VYGSTAGE|{name}|{ms}|{}|{}{}", kb("VmRSS:"), kb("VmHWM:"), allocator_counters());
     prof::dump(name);
     let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// The allocator's live, free and unmapped bytes in kB, each after a `|`; empty without them.
+fn allocator_counters() -> String {
+    #[cfg(feature = "cli")]
+    {
+        let names = ["generic.current_allocated_bytes", "tcmalloc.pageheap_free_bytes", "tcmalloc.pageheap_unmapped_bytes"];
+        let v: Option<Vec<usize>> = names.iter().map(|n| vyges_tcmalloc_lib::numeric_property(n)).collect();
+        if let Some(v) = v {
+            return v.iter().map(|b| format!("|{}", b / 1024)).collect();
+        }
+    }
+    String::new()
 }
 
 /// `VYGES_RSZ_STAGES` work counters: per site, calls, wall ns and items, cumulative, printed at

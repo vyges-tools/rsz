@@ -3362,11 +3362,14 @@ impl<'c, 'd> Repair<'c, 'd> {
         timer.hold(design)?;
         let mut r = Self::on_timer(ctx, design, args, timer)?;
         let done = f(&mut r);
+        crate::stage("held:work");
         // the design goes back in the database's order on a stop too; the stop is what is reported
         let finished = r.timer.finish(r.design);
+        crate::stage("held:finish");
         let out = done?;
         finished?;
         r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        crate::stage("held:levels");
         Ok((r.out, out))
     }
 
