@@ -45,17 +45,53 @@ fn check_driver_arc_slew(g: &Graph<'_>, inst: &str, from: &str, role: Role, arc:
     }
 }
 
-/// `RepairDesign::repairDriverSlew(corner, drvr_pin)`, from the load cap on: every swappable size
-/// of the driver's cell, in `getSwappableCells` order, scored by its worst slew excess over its own
-/// port's margined limit (0 with no limit); `std::ranges::sort` — two non-violating sizes by
-/// liberty area, otherwise by violation — and the first. Returns the size to swap to, or `None`
-/// (a top-level port, dont_touch, not a CORE master, no swappable size, or the cell it has).
+/// One `repairDriverSlew` candidate: its worst slew excess, the cell, whether it is a VT change
+/// (not in the sizing set), its liberty area and leakage (`cellLeakage`, 0 without one).
+#[derive(Debug, Clone, Copy)]
+pub struct SizeCandidate<'c> {
+    pub violation: f32,
+    pub cell: &'c str,
+    pub vt_change: bool,
+    pub area: f32,
+    pub leakage: f32,
+}
+
+/// The candidates' order (OpenROAD #12230 at the b6cfa691 pin): a non-violating candidate before
+/// a violating one; violating ones by the smaller violation; non-violating ones the sizing set
+/// before a VT change, then the smaller area, then the lower leakage. (Before: two non-violating
+/// by area, otherwise by violation.)
+pub fn size_candidate_less(a: &SizeCandidate<'_>, b: &SizeCandidate<'_>) -> bool {
+    let (a_ok, b_ok) = (a.violation == 0.0, b.violation == 0.0);
+    if a_ok != b_ok {
+        return a_ok;
+    }
+    if !a_ok {
+        return a.violation < b.violation;
+    }
+    if a.vt_change != b.vt_change {
+        return !a.vt_change;
+    }
+    if a.area != b.area {
+        return a.area < b.area;
+    }
+    a.leakage < b.leakage
+}
+
+/// `RepairDesign::repairDriverSlew(corner, drvr_pin)`, from the load cap on (OpenROAD #12230 at the
+/// b6cfa691 pin): the candidates are every swappable size of the driver's cell, in
+/// `getSwappableCells` order, then each size's VT equivalents (`getVTEquivCells`: none below two
+/// VT categories) not seen yet, each once. A candidate without the driver's port is skipped. Each
+/// is scored by its worst slew excess over its own port's margined limit (0 with no limit), over
+/// the arcs TO the driver's port only (`timingArcSetsTo`: a multi-output cell's other outputs see
+/// other loads); `std::ranges::sort` by [`size_candidate_less`] and the first. Returns the cell
+/// to swap to, or `None` (a top-level port, dont_touch, not a CORE master, no swappable size, or
+/// the cell it has). No candidate at all is RSZ-0144.
 ///
-/// At the violating `corner` (`g` is its timer): each size's limit is its CORNER port's
-/// (`findSlewLimit(port, corner)`); its arcs and their models are the LINK size's (`timingArcSets()`
+/// At the violating `corner` (`g` is its timer): each candidate's limit is its CORNER port's
+/// (`findSlewLimit(port, corner)`); its arcs and their models are the LINK cell's (`timingArcSets()`
 /// on the link cell — not the corner's models); the input slews are the corner's.
 #[allow(clippy::too_many_arguments)]
-pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap: f32, sizing: &Sizing<'_>, limits: &Limits, slew_margin: f64, clocks: &std::collections::HashSet<usize>, trace: &mut Trace) -> Result<Option<String>, Stop> {
+pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap: f32, sizing: &Sizing<'_>, vt_category_count: usize, limits: &Limits, slew_margin: f64, clocks: &std::collections::HashSet<usize>, trace: &mut Trace) -> Result<Option<String>, Stop> {
     if d.dont_touch || d.fixed || !d.logic_std_cell {
         return Ok(None);
     }
@@ -63,9 +99,26 @@ pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap
     if equiv_cells.is_empty() {
         return Ok(None);
     }
-    let mut sizes: Vec<(f32, &str, f32)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
     for size_cell in &equiv_cells {
+        if seen.insert(size_cell.clone()) {
+            candidates.push((size_cell.clone(), false));
+        }
+    }
+    for size_cell in &equiv_cells {
+        for vt_cell in sizing.vt_equiv_cells(size_cell, vt_category_count) {
+            if seen.insert(vt_cell.clone()) {
+                candidates.push((vt_cell, true));
+            }
+        }
+    }
+    let mut sizes: Vec<SizeCandidate<'_>> = Vec::new();
+    for (size_cell, vt_change) in &candidates {
         let c = sizing.libs.link_cell(size_cell).expect("a link cell");
+        if c.port(d.port).is_none() {
+            continue;
+        }
         let lib = sizing.libs.scene_library(corner, size_cell).expect("its library");
         let mut violation = 0.0f32;
         let port = sizing.libs.scene_cell(corner, size_cell).and_then(|sc| sc.port(d.port));
@@ -75,21 +128,24 @@ pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap
         };
         if limit_exists {
             let limit_w_margin = (f64::from(limit) * (1.0 - slew_margin / 100.0)) as f32;
-            // Not checks, not tristate enable/disable, not clock-tree path arcs (those roles carry
-            // no arcs here).
-            for set in c.arc_sets.iter().filter(|s| !s.role.is_timing_check()) {
+            // The arcs to the driver's port; not checks, not tristate enable/disable, not
+            // clock-tree path arcs (those roles carry no arcs here).
+            for set in c.arc_sets.iter().filter(|s| s.to == d.port && !s.role.is_timing_check()) {
                 for arc in &set.arcs {
                     check_driver_arc_slew(g, d.inst, &set.from, set.role, arc, load_cap, limit_w_margin, clocks, &mut violation);
                 }
             }
         }
         crate::tpush!(trace, "rdsc|{size_cell}|{limit_exists}|{}|{}|{}", g9(f64::from(if limit_exists { limit } else { 0.0 })), g9(f64::from(violation)), g9(f64::from(c.area)));
-        sizes.push((violation, size_cell, c.area));
+        sizes.push(SizeCandidate { violation, cell: size_cell, vt_change: *vt_change, area: c.area, leakage: crate::sizing::cell_leakage(c).unwrap_or(0.0) });
     }
-    // `std::ranges::sort` over `pair<float, LibertyCell*>`: libc++'s introsort, so a tie in a
-    // longer list is ordered by its partitioning, not by input order.
-    order::libcxx_sort_by(&mut sizes, |a, b| if a.0 == 0.0 && b.0 == 0.0 { a.2 < b.2 } else { a.0 < b.0 });
-    let selected = sizes[0].1;
+    if sizes.is_empty() {
+        return Err(Stop::error("RSZ-0144", format!("sizes list empty for cell {}\n", d.cell)));
+    }
+    // `std::ranges::sort`: libc++'s introsort, so a tie in a longer list is ordered by its
+    // partitioning, not by input order.
+    order::libcxx_sort_by(&mut sizes, size_candidate_less);
+    let selected = sizes[0].cell;
     crate::tpush!(trace, "rdsel|{selected}");
     Ok((selected != d.cell).then(|| selected.to_string()))
 }

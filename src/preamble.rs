@@ -227,6 +227,9 @@ pub struct Buffers {
     /// `-buffer_cell` — of the weakest drive-strength bucket of the footprint/VT-filtered list,
     /// the buffer with the least output intrinsic delay.
     pub port_buffer: String,
+    /// `lib_data_->sorted_vt_categories.size()`: the VT categories the buffer list holds, which
+    /// `getVTEquivCells` reads (fewer than two: no VT equivalents).
+    pub vt_category_count: usize,
 }
 
 /// `bufferDriveResistance`: the buffer output port's drive resistance.
@@ -454,6 +457,7 @@ pub fn find_buffers(libs: &Libs, masters: &BTreeMap<String, Master>, dont_use: &
 /// [`find_buffers`] with the session's clock-buffer pattern.
 pub fn find_buffers_with(libs: &Libs, masters: &BTreeMap<String, Master>, dont_use: &std::collections::BTreeSet<String>, exclude_clock_buffers: bool, pattern: &ClockPattern) -> Result<Buffers, Stop> {
     let BufferList { cells: list, by_site, by_footprint, sorted_vt, vt } = get_buffer_list_with(libs, masters, dont_use, exclude_clock_buffers, pattern)?;
+    let vt_category_count = sorted_vt.len();
     // "Pick the second most leaky VT for multiple VTs"; the only one with one.
     let best_vt = match sorted_vt.len() {
         0 => None,
@@ -512,7 +516,7 @@ pub fn find_buffers_with(libs: &Libs, masters: &BTreeMap<String, Master>, dont_u
     }
     let lowest = cells.last().cloned().ok_or_else(|| Stop::error("RSZ-0022", "no buffers found.".into()))?;
     let port_buffer = port_buffer(&kept, size);
-    Ok(Buffers { cells, lowest, port_buffer })
+    Ok(Buffers { cells, lowest, port_buffer, vt_category_count })
 }
 
 /// `findBuffers`' `port_buffer_`: over the weakest bucket (the last `max(1, bucket_size)` of the

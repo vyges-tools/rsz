@@ -304,6 +304,7 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
         r_strongest_buffer: r_strongest,
         buffer_lowest_drive: &buffers.lowest,
         buffer_cells: &buffers.cells,
+        vt_category_count: buffers.vt_category_count,
         pre: PreCheck::default(),
         checks: NetChecks { slew: true, cap: true, resize_drvr: true },
         timer,
@@ -593,6 +594,7 @@ pub fn repair_clk_nets_then(inputs: &Inputs<'_>, design: &mut dyn Design, clk_bu
         r_strongest_buffer: r_strongest,
         buffer_lowest_drive: &buffers.lowest,
         buffer_cells: &buffers.cells,
+        vt_category_count: buffers.vt_category_count,
         pre: PreCheck::default(),
         checks: NetChecks { slew: false, cap: false, resize_drvr: false },
         timer: None,
@@ -774,6 +776,8 @@ struct NetCtx<'a, 'b> {
     buffer_lowest_drive: &'b str,
     /// `buffer_cells_`, the pruned buffer list (the slew pre-check's input slews average it).
     buffer_cells: &'b [String],
+    /// The buffer list's VT categories (`getVTEquivCells`: none below two).
+    vt_category_count: usize,
     /// `PreChecks`, made once per `repairDesign` and kept across nets.
     pre: PreCheck,
     /// `repairNet`'s `check_slew`, `check_cap`, `resize_drvr`: on for `repairDesign`, off for
@@ -2030,7 +2034,7 @@ fn repair_driver_slew(design: &dyn Design, graphs: &[Graph<'_>], corner: usize, 
     if std::env::var_os("VYGES_RSZ_CHECK_CLOCKS").is_some() {
         assert_eq!(g.ideal_clock, timing::clock_pins(g, ctx.inputs.clock_sources).into_iter().collect(), "kept clock pins stale at {}", g.vname(dk));
     }
-    driver_slew::repair_driver_slew(g, corner, &d, load_cap, ctx.sizing, &ctx.inputs.limits, ctx.args.slew_margin, &g.ideal_clock, trace)
+    driver_slew::repair_driver_slew(g, corner, &d, load_cap, ctx.sizing, ctx.vt_category_count, &ctx.inputs.limits, ctx.args.slew_margin, &g.ideal_clock, trace)
 }
 
 /// `Resizer::makeBufferedNet(drvr_pin, corner)`: by the parasitics source — the Steiner tree
