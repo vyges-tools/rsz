@@ -1660,12 +1660,19 @@ impl CliDesign<'_> {
         self.undoing = true;
         self.pull_edits();
         self.undoing = false;
+        let mut restored = Vec::new();
         if let Some(gr) = self.gr.as_mut() {
             gr_trace(&format!("VYGR|eco|undo|levels_left={}", gr.after.eco.len()));
             for net in vyges_grt::global_route::undo_eco(&mut gr.after) {
                 gr_trace(&format!("VYGR|cb|restore|{net}"));
                 gr.mark(self.db, &net);
+                restored.push(net);
             }
+        }
+        // `inDbNetPostGuideRestore` reaches the estimator too (OpenROAD #12458):
+        // `parasiticsInvalid(net)` for each net whose guides the undo restored.
+        for net in &restored {
+            self.invalidate(net);
         }
         Ok(had_changes)
     }
