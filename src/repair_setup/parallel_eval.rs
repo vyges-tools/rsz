@@ -3603,59 +3603,76 @@ fn cell_fits_input_cap_budgets(cell: &vyges_sta::liberty::Cell, budgets: &[Input
 /// non-improving estimate, tail-admissible for the opposite-transition reject with a positive
 /// gain. Legal: the cell swap's side costs, then cost-scaled ([`cost_scaled`]).
 fn size_up_mt_estimate(libs: &crate::preamble::Libs, target: &Target, replacement: &str, cost_divisor: f32) -> Result<Estimate, Stop> {
+    if let Some(e) = sequential_swap_estimate(libs, target, replacement) {
+        return Ok(Estimate { score: cost_scaled(e.score, cost_divisor), ..e });
+    }
     let Some(context) = &target.estimator_context else { return Err(Stop::refused("RSZ-ABSENT", "SizeUpMt estimate without an estimator context".into())) };
     let d = crate::delay_estimator::estimate(libs, context, replacement);
-    // `chargeCellSwapSideCosts` asks the sequential estimator only for a legal estimate.
-    let seq = target.sequential_estimator.as_ref().filter(|_| d.legal).map(|s| s.estimate(libs, replacement));
-    size_up_mt_estimate_of(target, &d, seq, cost_divisor)
+    Ok(size_up_mt_estimate_of(&d, cost_divisor))
 }
 
 /// [`size_up_mt_estimate`] from the window estimate.
-fn size_up_mt_estimate_of(target: &Target, d: &crate::delay_estimator::DelayEstimate, seq: Option<SequentialResult>, cost_divisor: f32) -> Result<Estimate, Stop> {
+fn size_up_mt_estimate_of(d: &crate::delay_estimator::DelayEstimate, cost_divisor: f32) -> Estimate {
     use crate::delay_estimator::FailReason;
     let score = d.arrival_impr;
     if !d.legal {
-        return Ok(Estimate { legal: false, score: cost_scaled(score, cost_divisor), raw_gain: (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr), reason: d.reason.name(), tail_admissible: d.reason == FailReason::DualRfNonImproving && score > 0.0, side_loss: None, sequential_penalty: None });
+        return Estimate { legal: false, score: cost_scaled(score, cost_divisor), raw_gain: (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr), reason: d.reason.name(), tail_admissible: d.reason == FailReason::DualRfNonImproving && score > 0.0, side_loss: None, sequential_penalty: None };
     }
     let mut e = Estimate { legal: d.legal, score, raw_gain: Some(d.arrival_impr), reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None };
-    charge_cell_swap_side_costs(target, d, seq, &mut e)?;
+    charge_cell_swap_side_costs(d, &mut e);
     e.score = cost_scaled(e.score, cost_divisor);
-    Ok(e)
+    e
 }
 
 /// `VtSwapMtCandidate::estimate`: the window estimate of the VT cell. Not legal: a non-improving
 /// estimate keeps its gain as raw gain and, cost-scaled, as score; any other reject scores 0 with
 /// none. Legal: scored by the gain less the cell swap's side costs, cost-scaled ([`cost_scaled`]).
 fn vt_swap_mt_estimate(libs: &crate::preamble::Libs, target: &Target, cell: &str, cost_divisor: f32) -> Result<Estimate, Stop> {
+    if let Some(e) = sequential_swap_estimate(libs, target, cell) {
+        return Ok(Estimate { score: cost_scaled(e.score, cost_divisor), ..e });
+    }
     let Some(context) = &target.estimator_context else { return Err(Stop::refused("RSZ-ABSENT", "VtSwapMt estimate without an estimator context".into())) };
     let d = crate::delay_estimator::estimate(libs, context, cell);
-    let seq = target.sequential_estimator.as_ref().filter(|_| d.legal).map(|s| s.estimate(libs, cell));
-    vt_swap_mt_estimate_of(target, &d, seq, cost_divisor)
+    Ok(vt_swap_mt_estimate_of(&d, cost_divisor))
 }
 
 /// [`vt_swap_mt_estimate`] from the window estimate.
-fn vt_swap_mt_estimate_of(target: &Target, d: &crate::delay_estimator::DelayEstimate, seq: Option<SequentialResult>, cost_divisor: f32) -> Result<Estimate, Stop> {
+fn vt_swap_mt_estimate_of(d: &crate::delay_estimator::DelayEstimate, cost_divisor: f32) -> Estimate {
     use crate::delay_estimator::FailReason;
     if !d.legal {
         let raw = (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr);
-        return Ok(Estimate { legal: false, score: raw.map_or(0.0, |s| cost_scaled(s, cost_divisor)), raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None });
+        return Estimate { legal: false, score: raw.map_or(0.0, |s| cost_scaled(s, cost_divisor)), raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None };
     }
     let mut e = Estimate { legal: true, score: d.arrival_impr, raw_gain: Some(d.arrival_impr), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None };
-    charge_cell_swap_side_costs(target, d, seq, &mut e)?;
+    charge_cell_swap_side_costs(d, &mut e);
     e.score = cost_scaled(e.score, cost_divisor);
-    Ok(e)
+    e
 }
 
-/// `MoveCandidate::chargeCellSwapSideCosts`: a sequential side (`seq`, the target's sequential
-/// estimate of the replacement) is refused until the #12554 scoring is ported. When the estimate
-/// charged side paths, their loss comes off the gain (`side_loss_non_improving` at or below zero,
-/// tail-admissible with a positive own gain).
-fn charge_cell_swap_side_costs(target: &Target, d: &crate::delay_estimator::DelayEstimate, seq: Option<SequentialResult>, e: &mut Estimate) -> Result<(), Stop> {
-    if seq.is_some() {
-        // OpenROAD #12554 rewrote how a flip-flop swap is scored (`sequentialSwapEstimate`): not
-        // yet ported.
-        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the cell swap scoring of OpenROAD #12554 is not modelled", target.inst)));
+/// `MoveCandidate::sequentialSwapEstimate`: none without a sequential estimator. With one, a
+/// flip-flop swap is scored by it alone ([`sequential_swap_estimate_of`]); the caller cost-scales
+/// the score.
+fn sequential_swap_estimate(libs: &crate::preamble::Libs, target: &Target, replacement: &str) -> Option<Estimate> {
+    target.sequential_estimator.as_ref().map(|s| sequential_swap_estimate_of(s.estimate(libs, replacement)))
+}
+
+/// [`sequential_swap_estimate`] from the estimator's result: the score is its gain, the raw gain
+/// the target's own gain, and the penalty what the cell's other timing points take off the target
+/// gain (negative when they add to it). A legal swap that does not score above zero is
+/// `sequential_non_improving`.
+fn sequential_swap_estimate_of(swap: SequentialResult) -> Estimate {
+    let mut e = Estimate { legal: swap.legal, score: swap.gain, raw_gain: Some(swap.target_gain), reason: swap.reason, tail_admissible: false, side_loss: None, sequential_penalty: Some(swap.target_gain - swap.gain) };
+    if swap.legal && e.score <= 0.0 {
+        e.legal = false;
+        e.reason = "sequential_non_improving";
     }
+    e
+}
+
+/// `MoveCandidate::chargeCellSwapSideCosts`: when the estimate charged side paths, their loss
+/// comes off the gain (`side_loss_non_improving` at or below zero, tail-admissible with a positive
+/// own gain).
+fn charge_cell_swap_side_costs(d: &crate::delay_estimator::DelayEstimate, e: &mut Estimate) {
     let mut adjusted_gain = d.arrival_impr;
     if d.side_paths_evaluated > 0 {
         e.side_loss = Some(d.side_loss);
@@ -3667,7 +3684,6 @@ fn charge_cell_swap_side_costs(target: &Target, d: &crate::delay_estimator::Dela
             e.tail_admissible = d.arrival_impr > 0.0;
         }
     }
-    Ok(())
 }
 
 /// `VtSwapMtGenerator::generate`: the VT equivalents of the instance's cell other than it
@@ -5571,19 +5587,19 @@ mod tests {
     fn size_up_mt_scores_the_scaled_gain_less_the_side_loss() {
         use crate::delay_estimator::FailReason as F;
         let t = with_context(target_at(0));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), 2.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.tail_admissible, e.side_loss), (false, -2.0, Some(-2.0), "estimate_non_improving", false, None));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(false, 2.0, F::SideSlackFloorViolation, 1, 0.5), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(false, 2.0, F::SideSlackFloorViolation, 1, 0.5), 2.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.tail_admissible, e.side_loss), (false, 1.0, None, "side_slack_floor_violation", false, None));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(false, 2.0, F::DualRfNonImproving, 1, 0.5), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(false, 2.0, F::DualRfNonImproving, 1, 0.5), 2.0);
         assert_eq!((e.reason, e.tail_admissible), ("dual_rf_non_improving", true));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(false, -2.0, F::DualRfNonImproving, 1, 0.5), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(false, -2.0, F::DualRfNonImproving, 1, 0.5), 2.0);
         assert!(!e.tail_admissible);
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), 2.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.side_loss), (true, 1.0, Some(2.0), "estimate_legal", None));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 2, 0.5), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(true, 2.0, F::EstimateLegal, 2, 0.5), 2.0);
         assert_eq!((e.legal, e.score, e.side_loss), (true, 0.75, Some(0.5)));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 2, 3.0), None, 2.0).unwrap();
+        let e = size_up_mt_estimate_of(&delay_estimate(true, 2.0, F::EstimateLegal, 2, 3.0), 2.0);
         assert_eq!((e.legal, e.score, e.reason, e.tail_admissible, e.side_loss), (false, -1.0, "side_loss_non_improving", true, Some(3.0)));
     }
 
@@ -5594,29 +5610,49 @@ mod tests {
     fn vt_swap_mt_keeps_the_gain_only_of_a_non_improving_reject() {
         use crate::delay_estimator::FailReason as F;
         let t = with_context(target_at(0));
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), None, 1.0).unwrap();
+        let e = vt_swap_mt_estimate_of(&delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), 1.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason), (false, -2.0, Some(-2.0), "estimate_non_improving"));
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(false, 2.0, F::DualRfNonImproving, 1, 0.5), None, 1.0).unwrap();
+        let e = vt_swap_mt_estimate_of(&delay_estimate(false, 2.0, F::DualRfNonImproving, 1, 0.5), 1.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.tail_admissible), (false, 0.0, None, "dual_rf_non_improving", false));
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 1, 0.5), None, 1.0).unwrap();
+        let e = vt_swap_mt_estimate_of(&delay_estimate(true, 2.0, F::EstimateLegal, 1, 0.5), 1.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.side_loss), (true, 1.5, Some(2.0), Some(0.5)));
         // A costlier VT (OpenROAD #12153): the positive scores pay the divisor, the raw gain not.
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 1, 0.5), None, 1.5).unwrap();
+        let e = vt_swap_mt_estimate_of(&delay_estimate(true, 2.0, F::EstimateLegal, 1, 0.5), 1.5);
         assert_eq!((e.score, e.raw_gain), (1.0, Some(2.0)));
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(false, 3.0, F::EstimateNonImproving, 0, 0.0), None, 1.5).unwrap();
+        let e = vt_swap_mt_estimate_of(&delay_estimate(false, 3.0, F::EstimateNonImproving, 0, 0.0), 1.5);
         assert_eq!((e.score, e.raw_gain), (2.0, Some(3.0)));
     }
 
-    // OpenROAD #12554 rewrote how a flip-flop swap is scored on its sequential estimator
-    // (`sequentialSwapEstimate`); until that is ported a sequential side refuses rather than being
-    // scored by the old weighted-loss rule.
+    // sequentialSwapEstimate (OpenROAD #12554): a flip-flop swap is scored by the sequential
+    // estimate alone. Score = the estimator's gain, raw gain = the target's own gain, penalty =
+    // the own gain less the score; a legal swap scoring zero or less becomes
+    // sequential_non_improving; a reject keeps the estimator's reason. The generators then
+    // cost-scale a positive score only.
     #[test]
-    fn a_sequential_side_is_refused_until_the_new_scoring_is_ported() {
-        use crate::delay_estimator::FailReason as F;
-        let t = with_context(target_at(0));
-        let side = Some(SequentialResult { legal: true, gain: 1.0, worst_gain: 0.0, target_gain: 1.0, reason: "sequential_estimate_legal" });
-        assert!(size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side, 2.0).is_err());
-        assert!(vt_swap_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side, 1.0).is_err());
+    fn a_flip_flop_swap_is_scored_by_the_sequential_estimate_alone() {
+        let r = |legal, gain, target_gain, reason| SequentialResult { legal, gain, worst_gain: 0.0, target_gain, reason };
+        let e = sequential_swap_estimate_of(r(true, 1.0, 3.0, "sequential_estimate_legal"));
+        assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.sequential_penalty, e.side_loss, e.tail_admissible), (true, 1.0, Some(3.0), "sequential_estimate_legal", Some(2.0), None, false));
+        let e = sequential_swap_estimate_of(r(true, 0.0, -1.0, "sequential_estimate_legal"));
+        assert_eq!((e.legal, e.reason, e.sequential_penalty), (false, "sequential_non_improving", Some(-1.0)));
+        let e = sequential_swap_estimate_of(r(true, -2.0, 1.0, "sequential_estimate_legal"));
+        assert_eq!((e.legal, e.score, e.reason), (false, -2.0, "sequential_non_improving"));
+        let e = sequential_swap_estimate_of(r(false, 0.0, 0.0, "sequential_output_limit"));
+        assert_eq!((e.legal, e.reason), (false, "sequential_output_limit"));
+        // without a sequential estimator the window estimate decides
+        assert!(sequential_swap_estimate(&crate::preamble::Libs::default(), &with_context(target_at(0)), "X").is_none());
+        // with one, VtSwapMt and SizeUpMt take its estimate before (and without) a window one
+        let mut t = target_at(0);
+        t.sequential_estimator = Some(bare_sequential_estimator(&["X"]));
+        let libs = crate::preamble::Libs::default();
+        for e in [vt_swap_mt_estimate(&libs, &t, "X", 2.0).unwrap(), size_up_mt_estimate(&libs, &t, "X", 2.0).unwrap()] {
+            assert_eq!((e.legal, e.reason, e.raw_gain, e.sequential_penalty), (false, "sequential_missing_endpoint_check", Some(0.0), Some(0.0)));
+        }
+    }
+
+    /// A prepared sequential estimator over `candidates` with no timing point.
+    fn bare_sequential_estimator(candidates: &[&str]) -> crate::sequential_timing::SequentialTimingEstimator {
+        crate::sequential_timing::SequentialTimingEstimator { kind: crate::sequential_timing::FlipFlopKind::LaunchCell, candidates: candidates.iter().map(|c| c.to_string()).collect(), checks: Vec::new(), prepare_failure: "", rules: Default::default(), launches: Vec::new(), target_pin: None, input_nets: Default::default(), keeps_output_limits: vec![true; candidates.len()], side_pins: Vec::new(), prepared_pins: None }
     }
 
     // replacementFitsInputCapBudgets: per budget, the replacement port's largest max cap (0 without
