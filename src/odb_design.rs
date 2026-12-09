@@ -1664,7 +1664,10 @@ impl CliDesign<'_> {
         // `journalRestore` → `init()` → `initDesignArea` BEFORE the undo: the count still holds
         // the undone edits (`recountDesignAreaAfterUndo` is the parallel policy's remedy).
         self.area = design_area(self.db);
-        let had_changes = !self.db.eco_is_empty().map_err(|e| e.to_string())?;
+        // `ecoEmpty` sees the guides too: a level whose only edits are a reroute's guides is not
+        // empty, so the restore re-times (OpenROAD #12458 re-estimates the restored nets).
+        let guides = self.gr.as_ref().and_then(|gr| gr.after.eco.last()).map(Vec::as_slice);
+        let had_changes = journal_level_changed(guides, !self.db.eco_is_empty().map_err(|e| e.to_string())?);
         self.db.eco_undo().map_err(|e| e.to_string())?;
         // An undo can bring back what the held skips no longer describe: computed again.
         self.skips = None;
@@ -1684,9 +1687,11 @@ impl CliDesign<'_> {
             }
         }
         // `inDbNetPostGuideRestore` reaches the estimator too (OpenROAD #12458):
-        // `parasiticsInvalid(net)` for each net whose guides the undo restored.
+        // `parasiticsInvalid(net)` for each net whose guides the undo restored: re-estimated
+        // from the restored guides, and its delays invalidated, at the restore's update.
         for net in &restored {
             self.invalidate(net);
+            self.timer.est_invalid.insert(net.clone());
         }
         Ok(had_changes)
     }
@@ -2550,6 +2555,13 @@ impl CliDesign<'_> {
     }
 }
 
+/// `odb::dbDatabase::ecoEmpty` of the level about to be undone: guides are journaled like any
+/// other edit, so a level whose only edits are guide creations or deletions (a reroute) is not
+/// empty, and `journalRestore` re-times after its undo.
+fn journal_level_changed(guides: Option<&[vyges_grt::global_route::GuideEdit]>, odb_changed: bool) -> bool {
+    odb_changed || guides.is_some_and(|l| !l.is_empty())
+}
+
 /// `dbSigType::isSupply`: POWER or GROUND. A supply net carries no estimated parasitics and every
 /// cell's power pin is on it, so `parasiticsInvalid` leaves it alone (OpenROAD #12350).
 fn supply_sig_type(sig_type: &str) -> bool {
@@ -3090,6 +3102,21 @@ mod tests {
     /// Rule (`Resizer::shouldLegalize` + `GlobalRouter::isDetailedRouted`, OpenROAD #11872): a
     /// routed design (a non-special ROUTED net with a wire) is legalized under placement
     /// parasitics too; a special net, a net with no wire, or another wire type is no route.
+    /// Upstream rule (`Resizer::journalRestore`, `EstimateParasitics::inDbNetPostGuideRestore`,
+    /// OpenROAD #12458): `ecoEmpty` counts journaled guides, so undoing a level that only rerouted
+    /// nets is a change: the timer runs again, on the restored nets' parasitics re-estimated from
+    /// the restored guides. Witness: cases-repin repin_reroute_undo, which re-timed nothing after
+    /// the restore and carried the rejected reroutes' slack into the next endpoint.
+    #[test]
+    fn a_restore_of_only_guide_edits_is_a_change() {
+        use vyges_grt::global_route::GuideEdit;
+        let reroute = [GuideEdit::Created("n1".into(), Vec::new())];
+        assert!(journal_level_changed(Some(&reroute), false));
+        assert!(!journal_level_changed(Some(&[]), false));
+        assert!(!journal_level_changed(None, false));
+        assert!(journal_level_changed(None, true));
+    }
+
     #[test]
     fn a_detail_routed_design_is_legalized_under_any_parasitics() {
         assert!(is_detailed_routed(false, "ROUTED", true));
