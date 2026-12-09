@@ -1546,7 +1546,7 @@ impl Repair<'_, '_> {
             return Ok(true);
         }
         self.pe_note_missed_batch(pe, utilization_legal);
-        if self.pe_salvage_missed_batch(pe, pool, pre_batch_wns, batch_moves)? {
+        if self.pe_salvage_missed_batch(pe, pool, pre_batch_wns, wns, batch_moves)? {
             pe_trace(&format!("VYGP|verdict|{}|salvaged\n", pe.batch_index));
             return Ok(true);
         }
@@ -1651,7 +1651,7 @@ impl Repair<'_, '_> {
     /// culprits: the culprits go on the tabu list and are reverted — cell swaps in place, else
     /// the batch rolled back and re-committed without them — then the batch is timed and judged
     /// again; spared victims get a second pass.
-    fn pe_salvage_missed_batch(&mut self, pe: &mut ParallelEval, pool: &BatchPool, pre_batch_wns: f32, batch_moves: &mut i32) -> Result<bool, Stop> {
+    fn pe_salvage_missed_batch(&mut self, pe: &mut ParallelEval, pool: &BatchPool, pre_batch_wns: f32, wns_after: f32, batch_moves: &mut i32) -> Result<bool, Stop> {
         let b = pe.batch_index;
         if !pe.batch_journal_open || pe.batch_candidates.is_empty() {
             pe_trace(&format!("VYGP|salv|{b}|skip=journal_or_empty\n"));
@@ -1663,13 +1663,21 @@ impl Repair<'_, '_> {
             return Ok(false);
         }
         let batch_size = pe.batch_candidates.len();
-        let (culprits, mut victims) = self.pe_find_batch_culprits(pe, pool, pre_batch_wns)?;
+        // `planSalvage`: a mixed batch that gained WNS in the tail keeps its bank swaps alone
+        // (`acceptsBatch` exempts a batch of bank swaps only); else the culprits are reverted.
+        let moves: Vec<(usize, bool)> = pe.batch_candidates.iter().map(|&k| (k, pe_batch_move_is_bank_swap(pool, k))).collect();
+        let split = pe_bank_split(pe.tail.active, pe.tail.speculating(), fuzzy::less(pe.checkpoint_wns, wns_after), &moves);
+        let bank_split = split.is_some();
+        let (culprits, mut victims) = match split {
+            Some(reverts) => (reverts, Vec::new()),
+            None => self.pe_find_batch_culprits(pe, pool, pre_batch_wns)?,
+        };
         if culprits.is_empty() || culprits.len() >= batch_size {
             pe_trace(&format!("VYGP|salv|{b}|skip=culprits|n={}|batch={batch_size}\n", culprits.len()));
             return Ok(false);
         }
         pe_event("batch_salvage_attempts", "", "", 1);
-        pe_event("batch_culprits", "", "", culprits.len());
+        pe_event(if bank_split { "batch_salvage_bank_split" } else { "batch_culprits" }, "", "", culprits.len());
         let cfg = pe.config.parallel_eval;
         let mut skip: HashSet<usize> = HashSet::new();
         let tabu_moves = |pe: &mut ParallelEval, skip: &mut HashSet<usize>, moves: &[usize], id: &dyn Fn(&str) -> u32| {
@@ -1680,7 +1688,11 @@ impl Repair<'_, '_> {
             }
         };
         let design = &self.design;
-        tabu_moves(pe, &mut skip, &culprits, &|i| design.inst_id(i));
+        if bank_split {
+            skip.extend(culprits.iter().copied());
+        } else {
+            tabu_moves(pe, &mut skip, &culprits, &|i| design.inst_id(i));
+        }
         let mut in_place = true;
         let mut blocked = culprits;
         for pass in 0..2 {
@@ -2825,6 +2837,13 @@ fn pe_batch_move_is_bank_swap(pool: &BatchPool, k: usize) -> bool {
 /// `allMovesAreBankSwaps`: the batch has moves, every one a bank swap.
 fn pe_all_moves_are_bank_swaps(pe: &ParallelEval, pool: &BatchPool) -> bool {
     !pe.batch_candidates.is_empty() && pe.batch_candidates.iter().all(|&k| pe_batch_move_is_bank_swap(pool, k))
+}
+
+/// `planSalvage`'s split: in the tail, not speculating, a batch that gained WNS and holds a bank
+/// swap keeps its bank swaps alone — the reverts are its other moves, in batch order, and go on no
+/// tabu list. `None`: the culprits decide.
+fn pe_bank_split(tail_active: bool, speculating: bool, improves_wns: bool, moves: &[(usize, bool)]) -> Option<Vec<usize>> {
+    (tail_active && !speculating && improves_wns && moves.iter().any(|&(_, bank)| bank)).then(|| moves.iter().filter(|&&(_, bank)| !bank).map(|&(k, _)| k).collect())
 }
 
 /// `recordSwap`: a size or VT swap remembers the cell it replaces. (`replaceCell` finds masters
@@ -6197,6 +6216,18 @@ mod tests {
         assert!(!pe_accepts_batch(&pe, -1e-10, -1e-9 - 1e-12, true), "no WNS gain, no exemption");
         pe.tail.speculative_batches = 1;
         assert!(!pe_accepts_batch(&pe, -0.99e-10, tns, true), "not while speculating");
+    }
+
+    // planSalvage (OpenROAD #12554): in the tail, not speculating, a batch that gained WNS and
+    // holds a bank swap reverts its other moves (in batch order); otherwise the culprits decide.
+    #[test]
+    fn a_mixed_batch_that_gained_wns_in_the_tail_keeps_its_bank_swaps() {
+        let moves = [(3, false), (5, true), (8, false)];
+        assert_eq!(pe_bank_split(true, false, true, &moves), Some(vec![3, 8]));
+        assert_eq!(pe_bank_split(false, false, true, &moves), None);
+        assert_eq!(pe_bank_split(true, true, true, &moves), None);
+        assert_eq!(pe_bank_split(true, false, false, &moves), None);
+        assert_eq!(pe_bank_split(true, false, true, &[(3, false), (8, false)]), None);
     }
 
     /// `MissTabu` (upstream ParallelEvalState): `addTabu` skips an instance until batch
