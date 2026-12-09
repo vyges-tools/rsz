@@ -2038,19 +2038,22 @@ impl Repair<'_, '_> {
         let accepted = |touched: String, move_count: i64| ApplyResult { accepted: true, move_count, touched: vec![touched] };
         let rejected = ApplyResult::default();
         match c.kind {
-            // SizeUpMtCandidate: the max-capacitance check again on the state the batch has made
-            // (a REJECT), then `replaceCell`.
+            // SizeUpMtCandidate / VtSwapMtCandidate: `replacementKeepsLimits` again on the state the
+            // batch has made (a REJECT), then `replaceCell`.
             Move::SizeUp => {
-                if !self.pe_replacement_preserves_max_cap(target, &c.desc)? {
-                    self.debug("opt_moves", 1, format!("REJECT size_up_mt {}: {} -> {} max-cap re-check failed", target.driver_pin, target.cell, c.desc));
+                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_preserves_max_cap(target, &c.desc)? {
+                    self.debug("opt_moves", 1, format!("REJECT size_up_mt {}: {} -> {} limit re-check failed", target.driver_pin, target.cell, c.desc));
                     return Ok(rejected);
                 }
                 self.design.swap_master(&target.inst, &c.desc).map_err(|e| Stop::error("RSZ-REPLACE", e))?;
                 self.debug("opt_moves", 1, format!("ACCEPT size_up_mt {}: {} -> {}", target.driver_pin, target.cell, c.desc));
                 Ok(accepted(target.inst.clone(), 1))
             }
-            // VtSwapMtCandidate: `replaceCell`.
             Move::VtSwap => {
+                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_preserves_max_cap(target, &c.desc)? {
+                    self.debug("opt_moves", 1, format!("REJECT vt_swap_mt {}: {} -> {} limit re-check failed", target.driver_pin, target.cell, c.desc));
+                    return Ok(rejected);
+                }
                 self.design.swap_master(&target.inst, &c.desc).map_err(|e| Stop::error("RSZ-REPLACE", e))?;
                 self.debug("opt_moves", 1, format!("ACCEPT vt_swap_mt {}: {} -> {}", target.driver_pin, target.cell, c.desc));
                 Ok(accepted(target.inst.clone(), 1))
@@ -2844,6 +2847,13 @@ fn pe_all_moves_are_bank_swaps(pe: &ParallelEval, pool: &BatchPool) -> bool {
 /// tabu list. `None`: the culprits decide.
 fn pe_bank_split(tail_active: bool, speculating: bool, improves_wns: bool, moves: &[(usize, bool)]) -> Option<Vec<usize>> {
     (tail_active && !speculating && improves_wns && moves.iter().any(|&(_, bank)| bank)).then(|| moves.iter().filter(|&&(_, bank)| !bank).map(|&(k, _)| k).collect())
+}
+
+/// Which Mt moves check the replacement's limits again when applied: both cell swaps — the batch
+/// may have loaded a shared fanin net since the candidate was screened (two VT swaps on loads of
+/// one driver can each pass alone and together exceed its max capacitance; OpenROAD 3f734e04).
+fn pe_rechecks_limits_at_apply(kind: Move) -> bool {
+    matches!(kind, Move::SizeUp | Move::VtSwap)
 }
 
 /// `recordSwap`: a size or VT swap remembers the cell it replaces. (`replaceCell` finds masters
@@ -5839,6 +5849,15 @@ mod tests {
         assert!(size_up_option_grows(true, (10, 2.0), (20, 2.5)));
         assert!(size_up_option_grows(true, (10, 2.0), (10, 3.0)));
         assert!(!size_up_option_grows(true, (10, 2.0), (8, 1.0)));
+    }
+
+    #[test]
+    fn both_cell_swaps_recheck_their_limits_when_applied() {
+        // OpenROAD 3f734e04: a VT swap is re-validated at apply as a size-up is.
+        assert!(pe_rechecks_limits_at_apply(Move::SizeUp));
+        assert!(pe_rechecks_limits_at_apply(Move::VtSwap));
+        assert!(!pe_rechecks_limits_at_apply(Move::SwapPins));
+        assert!(!pe_rechecks_limits_at_apply(Move::Unbuffer));
     }
 
     // revertInPlace (OpenROAD #12554): the reverted move leaves the batch's moves and, at the
