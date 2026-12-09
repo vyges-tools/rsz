@@ -33,7 +33,8 @@ const INF: f32 = 1e30;
 /// `slew_margin_`, `cap_margin_` (percent), `relaxation_factor_`.
 const SLEW_MARGIN: f32 = 20.0;
 const CAP_MARGIN: f32 = 20.0;
-const RELAXATION_FACTOR: f32 = 0.01;
+/// `relaxation_factor_`: 0.05 since OpenROAD #12526 (was 0.01).
+const RELAXATION_FACTOR: f32 = 0.05;
 /// `kRebufferMaxFanout`.
 pub const REBUFFER_MAX_FANOUT: usize = 20;
 
@@ -2270,6 +2271,14 @@ fn load_text(pin: &str, x: &str, y: &str, cap: &str, slack: &str, sl: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`Rebuffer::relaxation_factor_`, OpenROAD #12526 at the b6cfa691 pin): area recovery
+    /// may give back 5% of the projected critical path delay (gate delay + path), not 1%.
+    #[test]
+    fn area_recovery_relaxes_by_five_percent_of_the_critical_path() {
+        assert_eq!(RELAXATION_FACTOR, 0.05);
+        assert_eq!((1.0e-9f32 + 3.0e-9) * RELAXATION_FACTOR, 4.0e-9f32 * 0.05);
+    }
 
     // Rule (BufferedNet::to_string, load case): the pin prints through the SDC network, so an
     // escaped bus bracket prints bare.
