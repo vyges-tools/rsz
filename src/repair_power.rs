@@ -58,7 +58,7 @@ pub type ParsedVtBudgets = Result<(Vec<VtBudget>, Vec<String>), (&'static str, V
 /// pattern's matches over every library.
 pub fn parse_vt_budget(value: &str, find: &dyn Fn(&str) -> Vec<String>) -> ParsedVtBudgets {
     let words = tcl_list(value);
-    if words.is_empty() || words.len() % 2 != 0 {
+    if words.is_empty() || !words.len().is_multiple_of(2) {
         return Err(("RSZ-3271", vec!["[ERROR RSZ-3271] -vt_budget must be pairs of library cells and a percent.".into()]));
     }
     let mut lines = Vec::new();
