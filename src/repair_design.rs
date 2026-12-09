@@ -217,9 +217,10 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
     if args.pre_placement {
         return Err(Stop::refused("RSZ-ABSENT", "the early sizing round (-pre_placement / -buffer_gain) is not modelled".into()));
     }
-    // The forward pass: each load in order, each scene in order — an over-limit load slew
-    // annotated at its limit in that scene, kept, by pin name, for the whole repair
-    // (`annotations_to_clean_up` is cleared only after it); its drivers remember the scene.
+    // The forward pass: each load in order, each scene in order — a load over its limit in any
+    // scene annotated in every scene of the mode at the smallest limit, kept, by pin name, for
+    // the whole repair (`annotations_to_clean_up` is cleared only after it); its drivers remember
+    // the last scene that violated.
     let loads = timing::ordered_load_pin_vertices(&graphs[0], &level);
     let items: Vec<Vec<(usize, usize, f32)>> = {
         let sc = timing::Scenes::new(&graphs);
@@ -256,6 +257,10 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
             if let Some(a) = anns.get(&v) {
                 crate::tpush!(trace, "annot|{}|{}|{}", g0.vname(v), inputs.libs.scene_name(k), g9(f64::from(a.limit)));
                 annotated[k].insert(g0.vname(v), a.limit);
+                // only a scene whose own limit the load broke names its drivers
+                if !a.violated {
+                    continue;
+                }
                 // a net's drivers once per net, not once per annotated load on it (a pass over
                 // every pin of the net each time: quadratic on a high-fanout net)
                 let drivers = match g0.vertex_net[v] {

@@ -224,57 +224,72 @@ pub fn levelized_drvr_vertices(g: &Graph<'_>, level: &[i32]) -> Vec<usize> {
     drvrs
 }
 
-/// One forward-pass annotation: the load, and the limit its slew is held at.
+/// One forward-pass annotation in one scene: the load, the limit its slew is held at, and whether
+/// the load's slew broke THIS scene's own limit (its drivers remember the scene).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
     pub load: usize,
     pub limit: f32,
+    pub violated: bool,
 }
 
-/// The forward pass's limit for scene 0's load `v` in scene `k`, as `Resizer::maxInputSlew(port,
-/// corner)` gives it: the LINK port must exist; the limit is the scene port's, the fallback default
-/// the link library's ([`max_input_slew_at`]). `(scene k's vertex, limit)`.
-pub fn load_limit(sc: &Scenes<'_, '_>, k: usize, v: usize, limits: &Limits) -> Option<(usize, f32)> {
-    let (link_lib, _) = port_of(sc.link(), v)?;
-    let vk = sc.at(k, v);
-    let (scene_lib, p) = port_of(&sc.graphs[k], vk)?;
-    Some((vk, max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, limits)))
+/// `RepairDesign::repairDesign`'s forward pass for one load at the b6cfa691 pin (OpenROAD #12535,
+/// #12543): the annotation is the MODE's, so one value holds the pin in every scene of the mode,
+/// violating or not. Given each scene's `(limit, violated)` (all scenes of one mode, in order),
+/// the value is the SMALLEST limit over every scene of the mode — so no scene reads a slew above
+/// its own limit — and the mode is annotated only when one of its scenes violates.
+pub fn mode_annotation(scenes: &[(f32, bool)]) -> Option<f32> {
+    if !scenes.iter().any(|&(_, violated)| violated) {
+        return None;
+    }
+    Some(scenes.iter().map(|&(limit, _)| limit).fold(f32::INFINITY, f32::min))
 }
 
 /// The forward pass of `RepairDesign::repairDesign`: each load (`items[k]`: scene `k`'s vertex,
 /// scene 0's, its limit, in the reference's order) whose max slew exceeds its limit on either
-/// transition is annotated at that limit on both, so the excess does not propagate.
+/// transition in ANY scene is annotated, max rise and fall, in EVERY scene — the scenes are one
+/// mode (`define_scene -mode` and `set_mode` are refused) — at the smallest limit over them
+/// ([`mode_annotation`]), so the excess does not propagate.
 ///
 /// 🔑 The design is already timed WITHOUT the annotations, and each one re-times only what it moves
 /// beyond fuzzy equality ([`vyges_sta::incr::annotate_by_level`]): past there the slews stay as they
 /// were, in the last digits not those of a whole timing with the annotations in place. Returns
 /// each scene's annotated loads (scene 0's vertices), in order.
 pub fn annotate_load_slews(graphs: &mut [Graph<'_>], incs: &mut [vyges_sta::incr::IncTimer], items: &[Vec<(usize, usize, f32)>], parasitics: &[&std::collections::HashMap<String, vyges_sta::graph::NetParasitics>]) -> Result<Vec<Vec<Annotation>>, String> {
-    let mut by_level: std::collections::BTreeMap<i32, Vec<(usize, usize, usize, f32)>> = Default::default();
+    // by level, each load (scene 0's vertex) once, with its (scene, scene vertex, limit) in scene order
+    let mut by_level: std::collections::BTreeMap<i32, Vec<(usize, Vec<(usize, usize, f32)>)>> = Default::default();
+    let mut at_load: std::collections::HashMap<usize, (i32, usize)> = Default::default();
     for (k, loads) in items.iter().enumerate() {
         for &(vk, v, limit) in loads {
             // a load no arc or wire drives has no slew to hold
             if graphs[k].in_edges[vk].iter().all(|&e| graphs[k].is_check(e)) {
                 continue;
             }
-            let level = graphs[0].with_vname(v, |n| incs[0].levels.get(n).copied()).unwrap_or(0);
-            by_level.entry(level).or_default().push((k, vk, v, limit));
+            let (level, i) = *at_load.entry(v).or_insert_with(|| {
+                let level = graphs[0].with_vname(v, |n| incs[0].levels.get(n).copied()).unwrap_or(0);
+                let list = by_level.entry(level).or_default();
+                list.push((v, Vec::new()));
+                (level, list.len() - 1)
+            });
+            by_level.get_mut(&level).expect("the load's level")[i].1.push((k, vk, limit));
         }
     }
     let levels: Vec<i32> = by_level.keys().copied().collect();
     let mut out: Vec<Vec<Annotation>> = vec![Vec::new(); graphs.len()];
     vyges_sta::incr::annotate_by_level(incs, graphs, parasitics, &levels, |level, gs| {
-        let over: Vec<_> = by_level[&level].iter().copied().filter(|&(k, vk, _, limit)| gs[k].slew[vk][RISE][MAX] > limit || gs[k].slew[vk][FALL][MAX] > limit).collect();
-        // `Sta::setAnnotatedSlew(load, …, max, rise and fall, limit)`, each scene its own
-        for &(k, vk, _, limit) in &over {
-            vyges_sta::scenes::set_annotated_slew(gs, &[(k, vk)], &[RISE, FALL], &[MAX], limit);
+        let mut moved = Vec::new();
+        for (v, scenes) in &by_level[&level] {
+            let checked: Vec<(f32, bool)> = scenes.iter().map(|&(k, vk, limit)| (limit, gs[k].slew[vk][RISE][MAX] > limit || gs[k].slew[vk][FALL][MAX] > limit)).collect();
+            let Some(value) = mode_annotation(&checked) else { continue };
+            // `Sta::setAnnotatedSlew(pin, mode, max, rise and fall, value)`: every scene of the mode
+            let at: Vec<(usize, usize)> = scenes.iter().map(|&(k, vk, _)| (k, vk)).collect();
+            vyges_sta::scenes::set_annotated_slew(gs, &at, &[RISE, FALL], &[MAX], value);
+            for (&(k, _, _), &(_, violated)) in scenes.iter().zip(&checked) {
+                out[k].push(Annotation { load: *v, limit: value, violated });
+            }
+            moved.push(gs[0].vname(*v));
         }
-        over.iter()
-            .map(|&(k, _, v, limit)| {
-                out[k].push(Annotation { load: v, limit });
-                gs[0].vname(v)
-            })
-            .collect()
+        moved
     })?;
     Ok(out)
 }
@@ -765,6 +780,19 @@ pub fn min_cap_load(libs: &[Library]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`RepairDesign::repairDesign` forward pass, OpenROAD #12543 at the b6cfa691 pin): the
+    /// slew annotation is the mode's — when ANY scene of the mode violates, every scene of the
+    /// mode is annotated at the smallest limit over ALL its scenes (a non-violating scene's
+    /// tighter limit included); no violation, no annotation. (Before: each violating scene its own
+    /// limit, then the smallest over the VIOLATING scenes.)
+    #[test]
+    fn a_mode_annotation_is_the_smallest_limit_over_every_scene_once_one_violates() {
+        assert_eq!(mode_annotation(&[(0.3, true), (0.2, false)]), Some(0.2));
+        assert_eq!(mode_annotation(&[(0.2, false), (0.3, true), (0.25, true)]), Some(0.2));
+        assert_eq!(mode_annotation(&[(0.3, false), (0.2, false)]), None);
+        assert_eq!(mode_annotation(&[]), None);
+    }
 
     /// Upstream rule (4155ac3): `TimingBase::executeTimingDriven` passes `findResizeSlacks` the
     /// placer's predicate `isValidSigType(net->getSigType())` — SIGNAL or CLOCK — which
