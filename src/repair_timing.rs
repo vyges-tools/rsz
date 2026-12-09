@@ -351,6 +351,13 @@ pub fn libraries_warning(a: &Args) -> Option<String> {
     a.libraries_given.then(|| "[WARNING RSZ-0063] -libraries is deprecated and its value is ignored.".to_string())
 }
 
+/// `resolvePathGroupName` at the b6cfa691 pin (OpenROAD #12376): a name `findPathGroupType`
+/// does not know but the SDC defines (`isPathGroupName`: a group path or a clock of that name)
+/// is a user group — a valid `-path_group`, restricting the repair to the timer's group.
+pub fn is_sdc_user_group(name: &str, sdc_names: &[&str]) -> bool {
+    !PATH_GROUP_NAMES.contains(&name) && sdc_names.contains(&name)
+}
+
 pub fn resolve_path_group(name: Option<&str>) -> (Option<&'static str>, Vec<String>) {
     let Some(name) = name else { return (None, Vec::new()) };
     match PATH_GROUP_NAMES.iter().find(|n| **n == name) {
@@ -855,6 +862,16 @@ mod tests {
 
     /// Rule (Resizer.tcl `repair_timing`, OpenROAD #12428): `-libraries` warns RSZ-0063 after the
     /// keys are parsed; its value is ignored. Without it, no line.
+    /// Rule (`resolvePathGroupName` / `PathGroupFilter`, OpenROAD #12376): a group the SDC names
+    /// that is no built-in one is a user group; a built-in name stays built-in.
+    #[test]
+    fn a_name_the_sdc_defines_is_a_user_group() {
+        assert!(is_sdc_user_group("critical", &["critical", "core_clk"]));
+        assert!(is_sdc_user_group("core_clk", &["critical", "core_clk"]));
+        assert!(!is_sdc_user_group("bogus", &["critical"]));
+        assert!(!is_sdc_user_group("reg2reg", &["reg2reg"]));
+    }
+
     #[test]
     fn libraries_warns_rsz_0063() {
         let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();

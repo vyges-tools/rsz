@@ -1454,6 +1454,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 // `-path_group` (`rsz::resolve_path_group`, before anything else of the command):
                 // an unknown name warns and restricts nothing; a group is not modelled yet.
                 let (path_group, path_group_lines) = rt::resolve_path_group(a.path_group.as_deref());
+                let requested_group = a.path_group.clone();
                 if !hold_part {
                     timing_runs.prefix = rt::libraries_warning(&a).into_iter().chain(path_group_lines).collect();
                 }
@@ -1606,6 +1607,15 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 order_groups_by_creation(&mut ssdc.path_delays, &group_order);
                 // `resolvePathGroupName`: a known group the constraints do not name
                 // (`isPathGroupName`: no group path, nor clock, of the name) is made.
+                // OpenROAD #12376: a name the SDC defines (`isPathGroupName`) that is no built-in
+                // group is a user group (`PathGroupType::kUser`), whose paths the timer decides —
+                // the reference restricts the repair to it (and CRIT_VT_SWAP walks its worst
+                // paths); its RSZ-0227 line is no longer printed. Not modelled: refused.
+                if let Some(name) = requested_group.as_deref().filter(|_| path_group.is_none()) {
+                    if rt::is_sdc_user_group(name, &ssdc.path_delays.iter().filter_map(|pd| pd.group.as_deref()).chain(ssdc.clocks.iter().map(|c| c.name.as_str())).collect::<Vec<_>>()) {
+                        return Err(format!("repair_timing -path_group {name}: a group the SDC defines (group_path), which the repair is restricted to since OpenROAD #12376: not modelled"));
+                    }
+                }
                 if let Some(name) = path_group {
                     let named = ssdc.path_delays.iter().any(|pd| pd.group.as_deref() == Some(name)) || ssdc.clocks.iter().any(|c| c.name == name);
                     if !named {
