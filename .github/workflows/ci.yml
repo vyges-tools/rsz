@@ -36,22 +36,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/opendb
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-opendb
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/opendb-lib
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-opendb-lib
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/sta
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-sta
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/grt
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-grt
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/est
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-est
       - uses: actions/checkout@v7
         with:
@@ -60,6 +65,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/loom
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-loom
       - uses: actions/checkout@v7
         with:
@@ -68,6 +74,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/dpl
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-dpl
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -90,22 +97,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/opendb
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-opendb
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/opendb-lib
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-opendb-lib
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/sta
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-sta
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/grt
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-grt
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/est
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-est
       - uses: actions/checkout@v7
         with:
@@ -114,6 +126,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/loom
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-loom
       - uses: actions/checkout@v7
         with:
@@ -122,6 +135,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: vyges-tools/dpl
+          ref: repin-b6cfa691  # repin branch; back to the default at the merge
           path: vyges-tools-dpl
 
       - name: Toolchain
