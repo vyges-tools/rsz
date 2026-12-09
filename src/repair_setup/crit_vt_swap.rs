@@ -137,12 +137,16 @@ impl Repair<'_, '_> {
             let ideal: BTreeSet<usize> = g.ideal_clock.iter().copied().collect();
             // `Vertex::isRegClk`: the from pin of a clock-to-output arc.
             let is_reg_clk = |v: usize| is_reg_clk(g, v);
-            let group_fanout = group_side.map(|from_inputs| find_group_fanout(g, &cs[0], from_inputs, &is_reg_clk));
+            // OpenROAD #12376: a group the SDC defines (`isSdcGroup`) is walked along each
+            // endpoint's worst group path, not through a fanin cone.
+            let user_group = ctx.path_group.filter(|n| crate::path_group::is_user_group(n));
+            let group_fanout = group_side.filter(|_| user_group.is_none()).map(|from_inputs| find_group_fanout(g, &cs[0], from_inputs, &is_reg_clk));
+            let group_ends = user_group.map(|n| s.group_path_ends(n, MAX, usize::MAX, -vyges_sta::search::INF_SLACK, vyges_sta::search::INF_SLACK)).unwrap_or_default();
             let mut visited: HashSet<usize> = HashSet::new();
             let mut crit_set: HashSet<String> = HashSet::new();
             for end in ends {
                 let Some(ev) = (0..g.vertices.len()).find(|&x| &g.vname(x) == end && s.is_endpoint(x)) else { continue };
-                if !visited.insert(ev) {
+                if user_group.is_none() && !visited.insert(ev) {
                     continue;
                 }
                 let mut endpoint_insts = 0;
@@ -153,7 +157,7 @@ impl Repair<'_, '_> {
                     // (`sta_->isClock(pin)`, OpenROAD #12261).
                     g.in_edges[cur].iter().rev().map(|&e| g.edges[e].from).filter(|&f| !is_reg_clk(f) && !cs[0].contains(&f) && in_group(f)).map(|f| (f, s.slack_of(f, MAX, None))).collect::<Vec<_>>()
                 };
-                walk_fanin_cone(ev, s.slack_of(ev, MAX, None), margin, &mut visited, fanins, |cur| {
+                let mut visit = |cur: usize| {
                     // Under a group an instance counts only through an output (its own delay on
                     // the group's paths; the endpoint's register is reached by its data pin).
                     let counted = counts_instance(group_fanout.is_some(), g.vertices[cur].is_driver);
@@ -182,7 +186,7 @@ impl Repair<'_, '_> {
                             // (`captureSlack`: the worst slack at its checked, non-clock inputs) and
                             // swapped to the VT that shortens that check (`bestCaptureVtCell`,
                             // `captureSetupGain`). Not modelled: refused where it would apply.
-                            if !fuzzy::less(inst_slack, margin) && group_fanout.is_none() {
+                            if !fuzzy::less(inst_slack, margin) && group_fanout.is_none() && user_group.is_none() {
                                 let capture = g.vertices.iter().enumerate().filter(|(u, ux)| !ux.is_driver && matches!(&ux.conn, Conn::Inst(j, _) if j == k) && !cs[0].contains(u) && g.in_edges[*u].iter().any(|&e| g.is_check(e))).map(|(u, _)| s.slack_of(u, MAX, None)).fold(f32::MAX, f32::min);
                                 if capture_vt_swap_applies(inst_slack, capture, margin) {
                                     capture_refusal.get_or_insert_with(|| format!("CRIT_VT_SWAP on {inst}: a register critical by its setup check, swapped to the VT that shortens it (OpenROAD #12230 capture cells): not modelled"));
@@ -218,7 +222,20 @@ impl Repair<'_, '_> {
                         }
                     }
                     endpoint_insts < MAX_CRIT_INSTANCES_PER_ENDPOINT
-                });
+                };
+                if user_group.is_some() {
+                    // `collectGroupPathInsts`: the endpoint's worst group path
+                    // (`findWorstSlackPath`), walked back from the endpoint to its startpoint, each
+                    // driver pin's instance considered (capped per endpoint, nearest first).
+                    let Some(e) = group_ends.iter().find(|e| e.vertex == ev) else { continue };
+                    for v in group_path_drivers(g, s, ev, e.path) {
+                        if !visit(v) {
+                            break;
+                        }
+                    }
+                } else {
+                    walk_fanin_cone(ev, s.slack_of(ev, MAX, None), margin, &mut visited, fanins, &mut visit);
+                }
             }
             Ok(())
         })?;
@@ -227,6 +244,28 @@ impl Repair<'_, '_> {
         }
         Ok(result)
     }
+}
+
+/// `collectGroupPathInsts`' walk: the vertices of the path ending at `end` (its `k`-th path), from
+/// the endpoint back to its startpoint — the launching register's output, past which the clock
+/// network lies, or the root — the driver pins only.
+fn group_path_drivers(g: &vyges_sta::graph::Graph<'_>, s: &vyges_sta::search::Search<'_, '_>, end: usize, k: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(mut p) = s.paths[end].get(k).copied() else { return out };
+    let mut v = end;
+    loop {
+        if g.vertices[v].is_driver {
+            out.push(v);
+        }
+        let Some(prev) = p.prev else { break };
+        if super::edge_arc_set(g, prev.edge).is_some_and(|a| matches!(a.role, Role::RegClkToQ | Role::LatchEnToQ)) {
+            break;
+        }
+        let Some(q) = s.paths[prev.vertex].iter().find(|q| q.tag == prev.tag).copied() else { break };
+        p = q;
+        v = prev.vertex;
+    }
+    out
 }
 
 /// `traverseFaninCone`'s capture test (OpenROAD #12230): an instance not critical by its

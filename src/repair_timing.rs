@@ -365,7 +365,7 @@ pub fn resolve_path_group(name: Option<&str>) -> (Option<&'static str>, Vec<Stri
         None => (
             None,
             vec![format!(
-                "[WARNING RSZ-0227] Unknown -path_group '{name}'. Valid path groups are {}. Timing optimization is not restricted to a path group.",
+                "[WARNING RSZ-0227] Unknown -path_group '{name}'. Valid path groups are {} or a group the SDC defines with group_path. Timing optimization is not restricted to a path group.",
                 PATH_GROUP_NAMES.join(", ")
             )],
         ),
@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(g, None);
         assert_eq!(
             lines,
-            ["[WARNING RSZ-0227] Unknown -path_group 'bogus'. Valid path groups are reg2reg, in2reg, reg2out, in2out, gated_clock. Timing optimization is not restricted to a path group."]
+            ["[WARNING RSZ-0227] Unknown -path_group 'bogus'. Valid path groups are reg2reg, in2reg, reg2out, in2out, gated_clock or a group the SDC defines with group_path. Timing optimization is not restricted to a path group."]
         );
         assert_eq!(resolve_path_group(Some("Reg2reg")).0, None);
         for n in PATH_GROUP_NAMES {

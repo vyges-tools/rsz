@@ -25,6 +25,12 @@ pub fn group_sides(name: &str) -> Option<(bool, bool)> {
     }
 }
 
+/// `PathGroupType::kUser` (OpenROAD #12376): a `-path_group` name that is no built-in group, and
+/// so one the SDC defines (`resolvePathGroupName` admits no other) — its paths are the timer's.
+pub fn is_user_group(name: &str) -> bool {
+    group_sides(name).is_none() && name != "gated_clock"
+}
+
 /// `groupStartpointKind == kPrimaryInput` of a group name: whether its paths start at a primary
 /// input, at a register, or anywhere (`kAny`: `gated_clock`, whose `startpointInGroup` is true).
 pub fn group_starts_at_input(name: &str) -> Option<bool> {
@@ -147,6 +153,15 @@ mod tests {
 
     /// Rules (`groupStartpointKind` / `groupEndpointKind`): `<start>2<end>`, `in` a primary input,
     /// `reg` a register, `out` a primary output; `gated_clock` names no sides.
+    /// Rule (`PathGroupType::kUser`, OpenROAD #12376): a name that is no built-in group is a
+    /// user group; gated_clock is built in though it names no sides.
+    #[test]
+    fn a_name_no_built_in_group_has_is_a_user_group() {
+        assert!(is_user_group("critical"));
+        assert!(!is_user_group("reg2reg"));
+        assert!(!is_user_group("gated_clock"));
+    }
+
     #[test]
     fn a_group_names_its_sides() {
         assert_eq!(group_sides("reg2reg"), Some((false, false)));
