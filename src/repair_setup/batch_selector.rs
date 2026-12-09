@@ -20,7 +20,17 @@ pub struct BatchCandidate {
     pub local_score: f32,
     pub priority_score: f32,
     pub endpoint_slack: f32,
+    /// A swap of the endpoint's own cell (a capture-cell target): it gains that endpoint alone,
+    /// so in score order it takes only the slots the path-driver moves leave.
+    pub is_capture_cell: bool,
     pub impact: MoveImpact,
+}
+
+/// `std::ranges::stable_partition(ranked, !is_capture_cell)`: the path-driver moves first, the
+/// capture-cell moves after them, each tier in its ranked order.
+fn capture_cells_last(candidates: &[BatchCandidate], ranked: &[usize]) -> Vec<usize> {
+    let (path_driver, capture): (Vec<usize>, Vec<usize>) = ranked.iter().partition(|&&k| !candidates[k].is_capture_cell);
+    path_driver.into_iter().chain(capture).collect()
 }
 
 /// `BatchConflictReason`, in declaration order: the stats' deferred counts are indexed by it.
@@ -65,6 +75,8 @@ pub struct BatchSelectionStats {
     pub batch_limited: i32,
     pub score_limited: i32,
     pub wns_reserved: i32,
+    /// The selected capture-cell moves.
+    pub capture_cells: i32,
     pub deferred: [i32; 6],
 }
 
@@ -169,6 +181,7 @@ impl BatchSelector {
         selection.evaluation_indices.push(candidate.evaluation_index);
         admission.impacts.push(&candidate.impact);
         admission.taken[position] = true;
+        selection.stats.capture_cells += i32::from(candidate.is_capture_cell);
         true
     }
 
@@ -208,19 +221,25 @@ impl BatchSelector {
     /// limited) — those the reserve took skipped — under the score floor: once the batch holds
     /// `score_floor_start` moves, a local score below `min_score_ratio` of the best one is score
     /// limited; when the local scores are in ranked order that ends the fill (the rest counted),
-    /// else that one candidate is skipped.
+    /// else that one candidate is skipped. The capture-cell moves follow the path-driver moves
+    /// (a stable partition of the ranking), and the score floor's best score is the first tier's:
+    /// the path-driver moves' when there are any.
     fn fill_by_score<'c>(&self, candidates: &'c [BatchCandidate], ranked: &[usize], batch_cap: i32, admission: &mut Admission<'c>, trace: &mut String) {
+        let ranked = &capture_cells_last(candidates, ranked);
         let mut best_local_score = 0.0f32;
         let mut local_score_ordered = true;
+        let first_tier = ranked.first().is_some_and(|&k| candidates[k].is_capture_cell);
         for (index, &k) in ranked.iter().enumerate() {
             // std::max(a, b): b only when a < b.
-            if best_local_score < candidates[k].local_score {
+            if candidates[k].is_capture_cell == first_tier && best_local_score < candidates[k].local_score {
                 best_local_score = candidates[k].local_score;
             }
             if index > 0 && candidates[k].local_score > candidates[ranked[index - 1]].local_score {
                 local_score_ordered = false;
             }
         }
+        let order: Vec<String> = ranked.iter().map(|&k| format!("{}{}", candidates[k].evaluation_index, if candidates[k].is_capture_cell { "c" } else { "" })).collect();
+        trace.push_str(&format!("VYGP|bpart|best_local={}|{}\n", e9i(best_local_score), order.join(",")));
         let taken = admission.taken.iter().filter(|&&t| t).count();
         trace.push_str(&format!(
             "VYGP|bfill|best_local={}|ordered={}|ratio={}|floor_start={}|taken={taken}\n",
@@ -313,7 +332,7 @@ mod tests {
     }
 
     fn cand(index: usize, score: f32, slack: f32, impact: MoveImpact) -> BatchCandidate {
-        BatchCandidate { evaluation_index: index, local_score: score, priority_score: score, endpoint_slack: slack, impact }
+        BatchCandidate { evaluation_index: index, local_score: score, priority_score: score, endpoint_slack: slack, is_capture_cell: false, impact }
     }
 
     fn plain() -> MoveImpact {
@@ -338,6 +357,28 @@ mod tests {
         assert_eq!(s.evaluation_indices, [1, 3, 0, 2]);
         assert_eq!((s.stats.considered, s.stats.batch_limited, s.stats.score_limited, s.stats.wns_reserved), (4, 0, 0, 0));
         assert!(t.starts_with("VYGP|brank|n=4|cap=8|reserve_worst=0|1,3,0,2\nVYGP|bres|reserve=0\n"), "{t}");
+    }
+
+    // fillByScore (OpenROAD #12554): the capture-cell moves follow the path-driver moves whatever
+    // their score, each tier in ranked order, and the score floor's best score is the first
+    // tier's — a strong capture-cell move does not raise the floor for the path-driver moves.
+    // The selected capture-cell moves are counted. With no path-driver moves the capture tier is
+    // the first and sets the floor.
+    #[test]
+    fn capture_cell_moves_take_the_slots_path_driver_moves_leave() {
+        let capture = |index: usize, score: f32| BatchCandidate { is_capture_cell: true, ..cand(index, score, -1.0, plain()) };
+        let cs = vec![capture(0, 10.0), cand(1, 1.0, -1.0, plain()), cand(2, 0.6, -1.0, plain()), capture(3, 4.0)];
+        let mut t = String::new();
+        let s = selector(0.5, 0).select(&cs, 3, false, &mut t);
+        assert_eq!(s.evaluation_indices, [1, 2, 0], "{t}");
+        assert_eq!((s.stats.batch_limited, s.stats.capture_cells), (1, 1));
+        assert!(t.contains("VYGP|bpart|best_local=1.000000000e+00|1,2,0c,3c\n"), "{t}");
+        // Only capture-cell moves: they form the first tier and set the floor; once two are in,
+        // 1.0 is under half of 10.0 and, the scores in ranked order, ends the fill.
+        let only = vec![capture(0, 10.0), capture(1, 1.0), capture(2, 9.0)];
+        let s = selector(0.5, 0).select(&only, 8, false, &mut String::new());
+        assert_eq!(s.evaluation_indices, [0, 2]);
+        assert_eq!(s.stats.capture_cells, 2);
     }
 
     // hardConflict: the reasons in order (write instance, write net, reconnect pin, write vs

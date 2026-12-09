@@ -435,6 +435,10 @@ pub struct Target {
     pub endpoint_pin: String,
     /// The failing endpoint the target was collected for.
     pub violated_endpoint_pin: String,
+    /// `kCaptureCellView` (`canBeCaptureCell`, OpenROAD #12554): the target is the cell whose
+    /// constrained input is the violating endpoint, named by one of its outputs (`driver_pin`);
+    /// else the path-driver view.
+    pub capture_cell: bool,
     /// The path's transition at the driver.
     pub driver_rf: usize,
     /// The driver's index in its expanded path, root first.
@@ -2828,6 +2832,7 @@ fn pe_collect_path_driver_targets(pe: &mut ParallelEval, view: &PathView, path_s
                 driver_pin: stage.pin.clone(),
                 endpoint_pin: endpoint_pin.clone(),
                 violated_endpoint_pin: violated.clone(),
+                capture_cell: false,
                 driver_rf: stage.rf,
                 path_index: index,
                 load_pin: seg.stages.get(index + 1).map(|s| s.pin.clone()),
@@ -3690,6 +3695,7 @@ fn pe_record_selection(pool: &BatchPool) {
     pe_event("batch_considered", "", "", stats.considered as usize);
     pe_event("batch_limited", "", "", stats.batch_limited as usize);
     pe_event("score_limited", "", "", stats.score_limited as usize);
+    pe_event("batch_capture_cells", "", "", stats.capture_cells as usize);
     for reason in BatchConflictReason::ALL {
         pe_event(&format!("conflict_{}", reason.name()), "", "", stats.deferred[reason as usize] as usize);
     }
@@ -3709,6 +3715,7 @@ fn pe_make_batch_candidates(pe: &ParallelEval, targets: &[Target], evaluations: 
     let weighted = pe_stall_weights_priority(pe);
     let priority = pe.config.parallel_eval.priority;
     let mut candidates = Vec::with_capacity(evaluations.len());
+    let mut bcell = String::new();
     for (index, evaluation) in evaluations.iter().enumerate() {
         let Some(best) = evaluation.best_candidate() else { continue };
         let local_score = best.estimate.score;
@@ -3720,8 +3727,12 @@ fn pe_make_batch_candidates(pe: &ParallelEval, targets: &[Target], evaluations: 
         } else {
             local_score
         };
-        candidates.push(BatchCandidate { evaluation_index: index, local_score, priority_score, endpoint_slack: targets[index].slack, impact: best.impact.clone() });
+        candidates.push(BatchCandidate { evaluation_index: index, local_score, priority_score, endpoint_slack: targets[index].slack, is_capture_cell: targets[index].capture_cell, impact: best.impact.clone() });
+        if targets[index].capture_cell {
+            bcell.push_str(&format!("VYGP|bcell|{}|{index}\n", pe.batch_index));
+        }
     }
+    pe_trace(&bcell);
     Ok(candidates)
 }
 
@@ -4876,6 +4887,7 @@ mod tests {
             driver_pin: "b1/Z".into(),
             endpoint_pin: "r1/D".into(),
             violated_endpoint_pin: "r1/D".into(),
+            capture_cell: false,
             driver_rf: 0,
             path_index,
             load_pin: None,
