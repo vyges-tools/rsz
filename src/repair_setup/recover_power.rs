@@ -156,17 +156,16 @@ impl Recovery<'_, '_> {
                         break;
                     }
                 } else {
-                    // The vertex saved so it is not tried again; the change undone.
+                    // The vertex saved so it is not tried again; the change undone FIRST, then the
+                    // failure counted (OpenROAD #12392): past the limit the pass ends with the
+                    // failed move undone, not kept, and not counted as a resize.
                     self.bad_vertices.insert(changed);
-                    failed_move_threshold += 1;
-                    if failed_move_threshold > FAILED_MOVE_THRESHOLD_LIMIT {
-                        self.report(format!("[INFO RSZ-0142] {FAILED_MOVE_THRESHOLD_LIMIT} successive tries yielded negative slack. Ending power recovery"));
-                        self.commit_journal()?;
-                        self.out.resized += 1;
-                        break;
-                    }
                     self.restore_journal()?;
                     self.debug(2, format!("{}/{} Undo resize for power Slack change {} -> {}", end_index, n, self.ds(worst_slack_before), self.ds(worst_slack_after)));
+                    if failed_move_ends_recovery(&mut failed_move_threshold) {
+                        self.report(format!("[INFO RSZ-0142] {FAILED_MOVE_THRESHOLD_LIMIT} successive tries yielded negative slack. Ending power recovery"));
+                        break;
+                    }
                 }
             } else {
                 self.commit_journal()?;
@@ -357,9 +356,30 @@ fn no_wider_same_height(candidate: (u32, u32), cell: (u32, u32)) -> bool {
     candidate.0 <= cell.0 && candidate.1 == cell.1
 }
 
+/// `recoverPower`'s count of successive failed moves, taken AFTER the failed move is undone
+/// (OpenROAD #12392 at the b6cfa691 pin): whether this failure ends the recovery — the count past
+/// `FAILED_MOVE_THRESHOLD_LIMIT`. The caller has already restored the journal; nothing is kept or
+/// counted. (Before: the limit was checked first, and the failed move committed and counted.)
+fn failed_move_ends_recovery(count: &mut i64) -> bool {
+    *count += 1;
+    *count > FAILED_MOVE_THRESHOLD_LIMIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`RecoverPower::recoverPower`, OpenROAD #12392): failures are counted one by one after
+    /// each undo; the one that takes the count past the limit ends the pass (the 501st with 500).
+    #[test]
+    fn the_failure_past_the_limit_ends_the_recovery() {
+        let mut count = 0;
+        for _ in 0..FAILED_MOVE_THRESHOLD_LIMIT {
+            assert!(!failed_move_ends_recovery(&mut count));
+        }
+        assert!(failed_move_ends_recovery(&mut count));
+        assert_eq!(count, FAILED_MOVE_THRESHOLD_LIMIT + 1);
+    }
 
     /// The reference sorts load delays descending, ties to the EARLIER path index.
     #[test]
