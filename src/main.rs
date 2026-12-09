@@ -477,6 +477,8 @@ mod tests {
         assert!(vyges_rsz::odb_design::polygon_rects(&[(0, 0), (10, 0), (10, 10), (0, 10)]).is_empty());
         let bbox = Some((0, 0, 1000, 1000));
         assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (100, 800)), (100, 800));
+        // straddling both rectangles, still wholly inside the core: stays
+        assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (100, 480)), (100, 480));
         assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (900, 700)), (900, 450));
         assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (700, 900)), (450, 900));
         assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (600, 600)), (600, 450));
