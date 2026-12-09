@@ -1452,7 +1452,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 // an unknown name warns and restricts nothing; a group is not modelled yet.
                 let (path_group, path_group_lines) = rt::resolve_path_group(a.path_group.as_deref());
                 if !hold_part {
-                    timing_runs.prefix = path_group_lines;
+                    timing_runs.prefix = rt::libraries_warning(&a).into_iter().chain(path_group_lines).collect();
                 }
                 // `-recover_power` dispatches to `rsz::recover_power` in place of setup and hold:
                 // -phases, -sequence and the setup flags never reach it.

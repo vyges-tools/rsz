@@ -80,6 +80,8 @@ pub struct Args {
     pub allow_setup_violations: bool,
     /// `-path_group`, as given (resolved by [`resolve_path_group`]).
     pub path_group: Option<String>,
+    /// `-libraries` given: deprecated, its value ignored (RSZ-0063, [`libraries_warning`]).
+    pub libraries_given: bool,
     /// The timer's levels as an earlier call left them (a session the caller carries across
     /// calls, as the reference's one timer does): the levels its incremental relevelization had
     /// reached, which a fresh levelization need not give. `None`: levelize from scratch.
@@ -193,6 +195,7 @@ impl Args {
             match_cell_footprint: false,
             allow_setup_violations: false,
             path_group: None,
+            libraries_given: false,
             sta_levels: None,
             placed_nets: false,
         };
@@ -279,12 +282,13 @@ impl Args {
                     a.max_buffer_percent = v;
                     i += 1;
                 }
-                // Read by the library selection only: accepted with its value.
+                // Deprecated (OpenROAD #12428): accepted with its value, which is ignored.
                 "-libraries" => {
                     // `parse_key_args`: a key that is the last word is STA-0560.
                     if i + 1 >= args.len() {
                         return Err("STA-0560: repair_timing -libraries missing value.".into());
                     }
+                    a.libraries_given = true;
                     i += 1;
                 }
                 "-skip_pin_swap" => a.skip_pin_swap = true,
@@ -340,6 +344,13 @@ pub const PATH_GROUP_NAMES: [&str; 5] = ["reg2reg", "in2reg", "reg2out", "in2out
 /// `resolvePathGroupName` (run by the Tcl before anything else of the command): a name
 /// `findPathGroupType` does not know warns RSZ-0227 and resolves to no group, so the repair is
 /// not restricted; a known one is the group's name. `None` in: no `-path_group`.
+/// `repair_timing` (Resizer.tcl, OpenROAD #12428 at the b6cfa691 pin): right after the arguments
+/// are parsed, `-libraries` warns RSZ-0063 that it is deprecated and ignored — the command's
+/// first line, before the path group's.
+pub fn libraries_warning(a: &Args) -> Option<String> {
+    a.libraries_given.then(|| "[WARNING RSZ-0063] -libraries is deprecated and its value is ignored.".to_string())
+}
+
 pub fn resolve_path_group(name: Option<&str>) -> (Option<&'static str>, Vec<String>) {
     let Some(name) = name else { return (None, Vec::new()) };
     match PATH_GROUP_NAMES.iter().find(|n| **n == name) {
@@ -840,6 +851,15 @@ mod tests {
         let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(p(&["-setup", "-libraries"]).unwrap_err(), "STA-0560: repair_timing -libraries missing value.");
         assert!(p(&["-setup", "-libraries", "lib"]).is_ok());
+    }
+
+    /// Rule (Resizer.tcl `repair_timing`, OpenROAD #12428): `-libraries` warns RSZ-0063 after the
+    /// keys are parsed; its value is ignored. Without it, no line.
+    #[test]
+    fn libraries_warns_rsz_0063() {
+        let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(libraries_warning(&p(&["-setup", "-libraries", "lib"])).as_deref(), Some("[WARNING RSZ-0063] -libraries is deprecated and its value is ignored."));
+        assert_eq!(libraries_warning(&p(&["-setup"])), None);
     }
 
     /// Rule (`moveTypeFromString`, OpenROAD #12418 at the b6cfa691 pin): an unknown `-sequence`
