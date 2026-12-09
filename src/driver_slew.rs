@@ -224,6 +224,20 @@ mod tests {
         Library::read(&lparse(&text).unwrap()).unwrap()
     }
 
+    /// Rule (`repairDriverSlew` candidate order, OpenROAD #12230): non-violating first; among
+    /// violating, the smaller violation; among non-violating, the sizing set before a VT change,
+    /// then the smaller area, then the lower leakage.
+    #[test]
+    fn non_violating_sizes_first_then_the_sizing_set_area_and_leakage() {
+        let c = |violation: f32, vt_change: bool, area: f32, leakage: f32| SizeCandidate { violation, cell: "x", vt_change, area, leakage };
+        assert!(size_candidate_less(&c(0.0, true, 9.0, 9.0), &c(0.1, false, 1.0, 1.0)));
+        assert!(!size_candidate_less(&c(0.2, false, 1.0, 1.0), &c(0.1, false, 9.0, 9.0)));
+        assert!(size_candidate_less(&c(0.0, false, 9.0, 9.0), &c(0.0, true, 1.0, 1.0)));
+        assert!(size_candidate_less(&c(0.0, true, 1.0, 9.0), &c(0.0, true, 2.0, 1.0)));
+        assert!(size_candidate_less(&c(0.0, false, 1.0, 1.0), &c(0.0, false, 1.0, 2.0)));
+        assert!(!size_candidate_less(&c(0.0, false, 1.0, 1.0), &c(0.0, false, 1.0, 1.0)));
+    }
+
     // Rule (findSlewLoadCap): the bisection keeps the LOWER bound, and stops within 1 % — on a
     // linear slew of r·C/10 (ns per fF) the answer is just under the load that meets the slew.
     #[test]
