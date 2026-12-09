@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use vyges_sta::graph::{Graph, NetlistRef, SdcEnv};
+use vyges_sta::liberty::{FALL, MAX, RISE};
 use vyges_sta::netlist::Netlist;
 use vyges_sta::incr::{EventCtx, IncTimer};
 
@@ -863,27 +864,14 @@ fn scene_graphs<'n>(inputs: &Inputs<'n>, netlist: NetlistRef<'n>) -> Result<Vec<
 /// handle on it — a graph edited in place ([`timer_graphs`]) moves to the next one.
 fn current_graphs<'n>(inputs: &Inputs<'n>, netlist: &Arc<Netlist>, annotated: &[HashMap<String, f32>]) -> Result<Vec<Graph<'n>>, Stop> {
     let mut graphs = scene_graphs(inputs, NetlistRef::Shared(netlist.clone()))?;
-    // the bits are the vertex's, one set for every scene: made once, shared by the scenes' graphs
-    // (their vertices are the netlist's, in the same order)
-    let blocked = vyges_sta::scenes::slew_blocked(&graphs[0], annotated, vyges_sta::scenes::AnnotationScope::PinFold);
     for (k, g) in graphs.iter_mut().enumerate() {
-        // by the name index (the caller asks for it next anyway), not a scan of every vertex —
-        // unless a name is shared (a bidirect pin's two vertices), where the scan takes both
-        let index = g.index();
-        g.slew_annotated = if index.len() == g.vertices.len() {
-            annotated[k].iter().filter_map(|(name, &l)| index.get(name).map(|&i| (i, l))).collect()
-        } else {
-            (0..g.vertices.len()).filter_map(|i| annotated[k].get(&g.vname(i)).map(|&l| (i, l))).collect()
-        };
-        g.slew_blocked = Some(blocked[k].clone());
+        // each scene's max annotations, rise and fall, by pin name (a name shared by a bidirect
+        // pin's two vertices annotates both: `vyges_sta::scenes::mode_slew_annotations`)
+        let by_pin: HashMap<String, vyges_sta::graph::SlewAnnotation> = annotated[k].iter().map(|(name, &l)| (name.clone(), vyges_sta::graph::slew_annotation(&[RISE, FALL], &[MAX], l))).collect();
+        g.slew_annotated = vyges_sta::scenes::mode_slew_annotations(g, &by_pin);
     }
     Ok(graphs)
 }
-
-// `Vertex::slewAnnotated(rf, min_max)` for a graph of any scene, the #581 fold
-// (`vyges_sta::scenes::AnnotationScope::PinFold`): one set of bits per vertex; a load annotated in
-// the first scene keeps its max slews in every scene, one annotated only in a later scene keeps
-// its min slews in every scene and its max slew nowhere ([`vyges_sta::graph::Graph::slew_blocked`]).
 
 /// The netlist edits the timers have taken, in order — what a graph made earlier replays to catch
 /// up ([`Graph::edit_seq`]: how far into it the graph is) — and how often graphs were edited in
@@ -1149,7 +1137,7 @@ pub(crate) fn edited_differs(g: &Graph<'_>, f: &Graph<'_>, inc: &IncTimer, queue
     if names(g, &mut g.ideal_clock.iter().copied()) != names(f, &mut f.ideal_clock.iter().copied()) {
         return Some("ideal clock pins".into());
     }
-    let annot = |gr: &Graph<'_>| -> BTreeMap<String, u32> { gr.slew_annotated.iter().map(|(&v, &l)| (gr.vname(v), l.to_bits())).collect() };
+    let annot = |gr: &Graph<'_>| -> BTreeMap<String, [[Option<u32>; 2]; 2]> { gr.slew_annotated.iter().map(|(&v, l)| (gr.vname(v), l.map(|r| r.map(|x| x.map(f32::to_bits))))).collect() };
     if annot(g) != annot(f) {
         return Some("annotated slews".into());
     }
@@ -1358,10 +1346,7 @@ fn repair_repeater_net<'g>(design: &mut dyn Design, in_pin: &str, out_pin: &str,
     let index = graphs[0].pin_index();
     for (k, g) in graphs.iter_mut().enumerate() {
         if let Some(v) = crate::timing::vertex_named(g, in_pin, false) {
-            g.slew_annotated.insert(v, 0.0);
-            if let Some(b) = g.slew_blocked.as_mut() {
-                Arc::make_mut(b).entry(v).or_default()[vyges_sta::liberty::MAX] = true;
-            }
+            g.slew_annotated.insert(v, vyges_sta::graph::slew_annotation(&[RISE, FALL], &[MAX], 0.0));
             g.find_vertex_delays(v, design.parasitics(k), &index, None).map_err(|e| Stop::refused("RSZ-TIMER", e))?;
         }
     }

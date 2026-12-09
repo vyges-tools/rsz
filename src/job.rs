@@ -1588,7 +1588,11 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 // The repair searches the constraints the timer reports on (one `Sta` per run):
                 // the mode's reading — both clock uncertainties, clock groups, false, multicycle
                 // and group paths in creation order (`vyges_sta::scenes::mode_search_sdc`).
-                let mut ssdc = vyges_sta::scenes::mode_search_sdc(s, &netlist, time_scale, clock_propagated)?;
+                // `-from [all_registers]` in an exception, as the reference's write_sdc may write
+                // it: the register clock pins, over the link libraries (`vyges_sta::load::registers_expanded`).
+                let mut expanded = s.clone();
+                vyges_sta::load::registers_expanded(&mut expanded, &netlist, &libs.libs);
+                let mut ssdc = vyges_sta::scenes::mode_search_sdc(&expanded, &netlist, time_scale, clock_propagated)?;
                 crate::env::add_virtual_latencies(&mut ssdc, &virtual_latencies)?;
                 // The groups earlier commands made stay in the constraints (`makeGroupPath` on the
                 // command SDC), after the file's own.
@@ -2233,6 +2237,7 @@ fn search_constraints_modelled(s: &vyges_loom::sdc::Sdc, db: &Db, libs: &Libs, c
     let mut underated = s.clone();
     underated.derates.clear();
     (underated.late_derate, underated.early_derate) = (None, None);
+    vyges_sta::load::registers_expanded(&mut underated, &netlist, &libs.libs);
     let s = &underated;
     let mut ssdc = vyges_sta::scenes::mode_search_sdc(s, &netlist, lib0.time_scale, clock_propagated)?;
     crate::env::add_virtual_latencies(&mut ssdc, virtual_latencies)?;

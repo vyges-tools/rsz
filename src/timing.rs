@@ -265,7 +265,10 @@ pub fn annotate_load_slews(graphs: &mut [Graph<'_>], incs: &mut [vyges_sta::incr
     let mut out: Vec<Vec<Annotation>> = vec![Vec::new(); graphs.len()];
     vyges_sta::incr::annotate_by_level(incs, graphs, parasitics, &levels, |level, gs| {
         let over: Vec<_> = by_level[&level].iter().copied().filter(|&(k, vk, _, limit)| gs[k].slew[vk][RISE][MAX] > limit || gs[k].slew[vk][FALL][MAX] > limit).collect();
-        vyges_sta::scenes::annotate_max_slews(gs, vyges_sta::scenes::AnnotationScope::PinFold, &over);
+        // `Sta::setAnnotatedSlew(load, …, max, rise and fall, limit)`, each scene its own
+        for &(k, vk, _, limit) in &over {
+            vyges_sta::scenes::set_annotated_slew(gs, &[(k, vk)], &[RISE, FALL], &[MAX], limit);
+        }
         over.iter()
             .map(|&(k, _, v, limit)| {
                 out[k].push(Annotation { load: v, limit });
