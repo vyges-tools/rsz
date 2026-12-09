@@ -311,6 +311,17 @@ impl Sizing<'_> {
         Ok(out)
     }
 
+    /// `Resizer::dontUse(cell)`: the session's dont_use or the liberty attribute.
+    pub fn is_dont_use(&self, cell: &str) -> bool {
+        self.dont_use.contains(cell) || self.libs.link_cell(cell).is_some_and(|c| c.dont_use)
+    }
+
+    /// `Resizer::canVtSwap(cell)` (OpenROAD #12236): more than one usable VT, or the cell is
+    /// dont_use with an equivalent in the usable VT.
+    pub fn can_vt_swap(&self, cell: &str, vt_category_count: usize) -> bool {
+        vt_category_count >= 2 || (self.is_dont_use(cell) && self.vt_equiv_cells(cell, vt_category_count).len() > 1)
+    }
+
     /// `Resizer::getVTEquivCells(source)`, the source among them: none with fewer than two VT
     /// categories (`sorted_vt_categories`) or no equivalent cells; else each equivalent cell — the
     /// source kept as is — not dont_use, with a master, of ANOTHER VT category, the same area
@@ -318,13 +329,19 @@ impl Sizing<'_> {
     /// ascending; then of two neighbours in one VT category, the one sharing the longer name
     /// prefix with the source is kept (ties: the later). The last is the least leaky's — the best.
     pub fn vt_equiv_cells(&self, source: &str, vt_category_count: usize) -> Vec<String> {
-        if vt_category_count < 2 {
+        // OpenROAD #12236: a dont_use source keeps its equivalents in the one usable VT (so a VT
+        // swap can move it there).
+        if vt_category_count < 2 && !self.is_dont_use(source) {
             return Vec::new();
         }
         let (Some(&k), Some(src_master), Some(src_cell)) = (self.equiv.class_of.get(source), self.masters.get(source), self.libs.link_cell(source)) else { return Vec::new() };
         // `cellVTType(a) == cellVTType(b)`: the same set of IMPLANT layers (the index and name
         // follow from the set).
         let vt = implant_set;
+        // a cell without an identified VT has no VT to swap from, and is no VT alternative
+        if vt(src_master).is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<String> = Vec::new();
         for name in &self.equiv.classes[k] {
             if name == source {
@@ -335,6 +352,9 @@ impl Sizing<'_> {
                 continue;
             }
             let (Some(m), Some(cell)) = (self.masters.get(name), self.libs.link_cell(name)) else { continue };
+            if vt(m).is_empty() {
+                continue;
+            }
             if vt(m) == vt(src_master) || !vyges_sta::fuzzy::equal(m.area as f32, src_master.area as f32) || m.site != src_master.site || cell.footprint != src_cell.footprint || cell.user_function_class != src_cell.user_function_class {
                 continue;
             }
@@ -612,6 +632,41 @@ mod tests {
         // By leakage alone R(1) L(2) XR(3) S(4): R and XR are not adjacent and both stayed.
         assert_eq!(s.vt_equiv_cells("BUF_L", 3), vec!["BUF_R".to_string(), "BUF_L".into(), "BUF_S".into()], "XBUF_R deduplicated against BUF_R");
         assert!(s.vt_equiv_cells("BUF_L", 1).is_empty(), "one VT category: none");
+    }
+
+    /// Rules (`getVTEquivCells` / `canVtSwap`, OpenROAD #12236): a cell without an implant layer
+    /// has no VT to swap from and is no VT alternative; with one usable VT a dont_use source keeps
+    /// its equivalents in the usable VT, and only such a cell can VT swap.
+    #[test]
+    fn an_unclassified_cell_is_no_vt_and_a_dont_use_cell_moves_to_the_usable_vt() {
+        let buf = |n: &str, leak: f32| {
+            format!(
+                r#"cell ({n}) {{ cell_leakage_power : {leak} ; pin (A) {{ direction : input ; }} pin (Z) {{ direction : output ; function : "A" ;
+                  timing () {{ related_pin : "A" ; timing_sense : positive_unate ; fall_transition (t) {{ values ("0, 1", "0, 1") ; }} }} }} }}"#
+            )
+        };
+        let l = lib(&format!(
+            r#"library (l) {{ lu_table_template (t) {{ variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ;
+              index_1 ("0, 1") ; index_2 ("0, 1") ; }} {} {} {} }}"#,
+            buf("BUF_L", 1.0),
+            buf("BUF_H", 2.0),
+            buf("BUF_N", 3.0)
+        ));
+        let vt = |n: &str| match n { "BUF_L" => vec!["lvt".to_string()], "BUF_H" => vec!["hvt".to_string()], _ => Vec::new() };
+        let masters: BTreeMap<String, Master> = ["BUF_L", "BUF_H", "BUF_N"].iter().map(|n| (n.to_string(), Master { site: "s".into(), area: 1, width: 1, height: 1, is_core: true, logic_std: true, implant_obs: vt(n) })).collect();
+        let equiv = make_equiv_cells(&l);
+        let loads = BTreeMap::new();
+        let none = BTreeSet::new();
+        let s = Sizing { libs: &l, masters: &masters, dont_use: &none, equiv: &equiv, target_loads: &loads, tgt_slews: [0.0; 2], tgt_scene: 0, limits: SizingLimits::default(), swappable_cache: Default::default(), clock_pattern: Default::default() };
+        assert_eq!(s.vt_equiv_cells("BUF_H", 2), vec!["BUF_L".to_string(), "BUF_H".into()], "BUF_N has no VT");
+        assert!(s.vt_equiv_cells("BUF_N", 2).is_empty(), "no VT to swap from");
+        assert!(!s.can_vt_swap("BUF_H", 1));
+        let hvt_dont_use: BTreeSet<String> = ["BUF_H".to_string()].into();
+        let d = Sizing { dont_use: &hvt_dont_use, ..s };
+        assert_eq!(d.vt_equiv_cells("BUF_H", 1), vec!["BUF_L".to_string(), "BUF_H".into()]);
+        assert!(d.can_vt_swap("BUF_H", 1));
+        assert!(!d.can_vt_swap("BUF_L", 1));
+        assert!(d.can_vt_swap("BUF_L", 2));
     }
 
     // Rules (makeEquivCells, sta::equivCells): same ports and functions ⇒ one class, sorted by

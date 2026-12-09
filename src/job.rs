@@ -1688,11 +1688,14 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 let violating_starts = rt::collect_violating(&starts, margin);
                 // `hasVtSwapCells`: more than one VT category among the buffers (`getBufferList` in
                 // the preamble, clock buffers always excluded since OpenROAD #12360).
-                let vt_category_count = {
+                // OpenROAD #12236: the sequence counts the dont_use VTs too (VT swap moves their
+                // instances to a usable VT).
+                let (vt_category_count, vt_count_with_dont_use) = {
                     let du = dont_use_state.clone();
-                    crate::preamble::get_buffer_list(&libs, &m, &du, true).map_err(|e| format!("{}: {}", e.code(), e.message()))?.sorted_vt.len()
+                    let l = crate::preamble::get_buffer_list(&libs, &m, &du, true).map_err(|e| format!("{}: {}", e.code(), e.message()))?;
+                    (l.sorted_vt.len(), l.vt_count_with_dont_use)
                 };
-                let seq = if recover { Vec::new() } else { rt::move_sequence(&a, vt_category_count > 1) };
+                let seq = if recover { Vec::new() } else { rt::move_sequence(&a, vt_count_with_dont_use > 1) };
                 // `GlobalSizingPolicy` and `SetupParallelEvalPolicy` have no preamble (no
                 // `SetupLegacyBase::start`): their lines start with their own.
                 let measured = matches!(plan, Some(rt::PhasePlan::GlobalSizing | rt::PhasePlan::ParallelEval));
@@ -1835,6 +1838,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         lowest_buffer: &buffers.lowest,
                         fast_buffers: &fast_buffers,
                         vt_category_count,
+                        vt_count_with_dont_use,
                         pin_addr: pin_addr.as_ref(),
                         hierarchy: db_hierarchy,
                         policy: crate::repair_setup::PolicyConfig::default(),

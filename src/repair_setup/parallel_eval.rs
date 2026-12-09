@@ -1420,7 +1420,7 @@ impl Repair<'_, '_> {
     fn pe_move_enabled(&self, m: Move) -> bool {
         let a = self.args;
         match m {
-            Move::VtSwap => !a.skip_vt_swap && self.ctx.vt_category_count > 1,
+            Move::VtSwap => !a.skip_vt_swap && self.ctx.vt_count_with_dont_use > 1,
             Move::SizeUp | Move::SizeUpMatch | Move::Reroute => true,
             Move::Buffer | Move::SplitLoad => !a.skip_buffering,
             Move::SwapPins => !a.skip_pin_swap,
@@ -2546,7 +2546,7 @@ impl Repair<'_, '_> {
             fixed: self.design.net_info().fixed_insts.contains(&target.inst),
             ok_to_buffer_net: self.ok_to_buffer_net(&target.driver_pin),
             logic_std: self.ctx.sizing.masters.get(&target.cell).is_some_and(|m| m.logic_std),
-            vt_swappable: self.ctx.vt_category_count >= 2 && self.ctx.sizing.masters.contains_key(&target.cell) && !select_candidate_cells(self.ctx, &target.cell).is_empty(),
+            vt_swappable: self.ctx.sizing.can_vt_swap(&target.cell, self.ctx.vt_category_count) && self.ctx.sizing.masters.contains_key(&target.cell) && !select_candidate_cells(self.ctx, &target.cell).is_empty(),
             driver_liberty: target.driver_pin.rsplit_once('/').is_some_and(|(_, port)| self.ctx.libs.link_cell(&target.cell).is_some_and(|c| c.port(port).is_some())),
             // UnbufferMtGenerator::isApplicable: the moves that block a serial removal (a resize
             // does not).

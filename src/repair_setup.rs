@@ -96,6 +96,9 @@ pub struct Ctx<'a> {
     pub fast_buffers: &'a [String],
     /// `vtCategoryCount()`: the VT categories among the buffers (`sorted_vt_categories`).
     pub vt_category_count: usize,
+    /// `vtCategoryCountWithDontUse()` (OpenROAD #12236): the identified VTs among all buffers,
+    /// dont_use ones included — whether VT swap is in the move sequence.
+    pub vt_count_with_dont_use: usize,
     /// The reference's pin addresses, when the gate supplies them ([`unbuffer::PinAddr`]).
     pub pin_addr: Option<&'a unbuffer::PinAddr>,
     /// `dbNetwork::hasHierarchy`: instance and net names print without their parent prefix.
@@ -5616,7 +5619,7 @@ impl Repair<'_, '_> {
     fn vt_swap_move(&mut self, view: &PathView, index: usize) -> Result<Option<MoveResult>, Stop> {
         let st = &view.stages[index];
         let (Some(inst), Some(cell)) = (&st.inst, &st.cell) else { return Ok(None) };
-        if self.ctx.vt_category_count < 2 || self.design.net_info().dont_touch_insts.contains(inst) || !self.ctx.sizing.masters.get(cell).is_some_and(|m| m.logic_std) {
+        if self.design.net_info().dont_touch_insts.contains(inst) || !self.ctx.sizing.masters.get(cell).is_some_and(|m| m.logic_std) || !self.ctx.sizing.can_vt_swap(cell, self.ctx.vt_category_count) {
             return Ok(None);
         }
         let Some(best) = select_better_rf_drive_vt_cell(self.ctx, cell) else { return Ok(None) };

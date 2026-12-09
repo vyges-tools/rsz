@@ -121,7 +121,7 @@ fn filter_hold_buffers<'l>(ctx: &HoldCtx<'l>, out: &mut HoldOutcome) -> Result<V
     }
     let best_site = shortest.first().map(|s| s.as_str());
     // "Pick the least leaky VT for multiple VTs": `sorted_vt_categories[0]`.
-    let best_vt = list.sorted_vt.first().map(|c| c.index);
+    let best_vt = crate::preamble::best_hold_vt(&list.sorted_vt);
     let lib_has_footprints = list.by_footprint.keys().any(|f| is_delay_cell(f));
     for (match_site, match_vt, match_footprint) in [(true, true, true), (false, true, true), (false, false, true), (false, false, false)] {
         let mut kept = Vec::new();

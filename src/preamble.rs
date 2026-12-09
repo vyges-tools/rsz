@@ -348,6 +348,25 @@ fn compress_vt_layer_name(name: &mut String) {
 /// "-". Each distinct set is numbered in the order it is FIRST asked about (`vt_hash_map_.size()
 /// + 1`) — `seen` holds the sets in that order, so the caller's call order is the numbering. The
 /// name folds the sorted layer names with [`merge_vt_layer_names`], then compresses it.
+/// `VTCategory::kUnclassifiedVtIndex`: a master without IMPLANT obstructions has no identified VT.
+pub const UNCLASSIFIED_VT_INDEX: u32 = 0;
+
+/// `findBuffers`' VT filter (OpenROAD #12236 at the b6cfa691 pin): with several identified VTs the
+/// second most leaky; with one there is nothing to choose and no filter (it would drop the buffers
+/// without an implant layer in a mixed library). Before: the only one.
+pub fn best_buffer_vt(sorted_vt: &[VtCategory]) -> Option<u32> {
+    match sorted_vt.len() {
+        0 | 1 => None,
+        n => Some(sorted_vt[n - 2].index),
+    }
+}
+
+/// `RepairHold::filterHoldBuffers`' VT (OpenROAD #12236): the least leaky, only with several
+/// identified VTs.
+pub fn best_hold_vt(sorted_vt: &[VtCategory]) -> Option<u32> {
+    (sorted_vt.len() > 1).then(|| sorted_vt[0].index)
+}
+
 pub fn vt_category(implant_obs: &[String], seen: &mut Vec<Vec<String>>) -> VtCategory {
     let mut layers: Vec<String> = Vec::new();
     for l in implant_obs {
@@ -383,6 +402,9 @@ pub struct BufferList<'l> {
     /// `sorted_vt_categories`: the categories the list holds (`vt_leakage_by_category`, a map in
     /// category order), sorted by average leakage, least leaky first (libc++ `std::sort`).
     pub sorted_vt: Vec<VtCategory>,
+    /// `vt_category_count_with_dont_use` (OpenROAD #12236): the identified VT categories among
+    /// all the buffers, dont_use ones included.
+    pub vt_count_with_dont_use: usize,
     /// `cells_by_site` / `cells_by_footprint`, by name.
     pub by_site: BTreeMap<String, usize>,
     pub by_footprint: BTreeMap<String, usize>,
@@ -407,24 +429,36 @@ pub fn get_buffer_list_with<'l>(libs: &'l Libs, masters: &BTreeMap<String, Maste
     let mut seen: Vec<Vec<String>> = Vec::new();
     // `VTLeakageStats`: the cell count, and the leakage summed in `float` (a cell with none counts).
     let mut leakage: BTreeMap<VtCategory, (u32, f32)> = BTreeMap::new();
+    let mut with_dont_use: std::collections::BTreeSet<VtCategory> = Default::default();
     for (li, lib) in libs.libs.iter().enumerate() {
-        for cell in lib.cells.values().filter(|c| !c.dont_use && c.is_buffer()) {
+        for cell in lib.cells.values().filter(|c| c.is_buffer()) {
             if exclude_clock_buffers && is_clock_buffer_with(cell, pattern) {
                 continue;
             }
-            if dont_use.contains(&cell.name) || cell.always_on || cell.is_isolation_cell || cell.is_level_shifter || !libs.is_link_cell(li, &cell.name) {
+            if cell.always_on || cell.is_isolation_cell || cell.is_level_shifter || !libs.is_link_cell(li, &cell.name) {
                 continue;
             }
             let Some(master) = masters.get(&cell.name) else { continue };
+            // OpenROAD #12236: the VT category is read before the dont_use test (so a dont_use
+            // buffer numbers its implant set too); an identified one counts with the dont_use VTs.
+            let category = vt_category(&master.implant_obs, &mut seen);
+            if category.index != UNCLASSIFIED_VT_INDEX {
+                with_dont_use.insert(category.clone());
+            }
+            if cell.dont_use || dont_use.contains(&cell.name) {
+                continue;
+            }
             *by_site.entry(master.site.clone()).or_default() += 1;
             if !cell.footprint.is_empty() {
                 *by_footprint.entry(cell.footprint.clone()).or_default() += 1;
             }
-            let category = vt_category(&master.implant_obs, &mut seen);
-            let stats = leakage.entry(category.clone()).or_default();
-            stats.0 += 1;
-            if let Some(l) = crate::sizing::cell_leakage(cell) {
-                stats.1 += l;
+            // a buffer without an identified VT forms no VT category
+            if category.index != UNCLASSIFIED_VT_INDEX {
+                let stats = leakage.entry(category.clone()).or_default();
+                stats.0 += 1;
+                if let Some(l) = crate::sizing::cell_leakage(cell) {
+                    stats.1 += l;
+                }
             }
             vt.insert(cell.name.clone(), category);
             list.push(cell);
@@ -447,7 +481,7 @@ pub fn get_buffer_list_with<'l>(libs: &'l Libs, masters: &BTreeMap<String, Maste
     };
     let mut sorted_vt: Vec<VtCategory> = leakage.keys().cloned().collect();
     crate::order::libcxx_sort_by(&mut sorted_vt, |a, b| average(a) < average(b));
-    Ok(BufferList { cells: list, vt, sorted_vt, by_site, by_footprint })
+    Ok(BufferList { cells: list, vt, sorted_vt, vt_count_with_dont_use: with_dont_use.len(), by_site, by_footprint })
 }
 
 pub fn find_buffers(libs: &Libs, masters: &BTreeMap<String, Master>, dont_use: &std::collections::BTreeSet<String>, exclude_clock_buffers: bool) -> Result<Buffers, Stop> {
@@ -456,14 +490,10 @@ pub fn find_buffers(libs: &Libs, masters: &BTreeMap<String, Master>, dont_use: &
 
 /// [`find_buffers`] with the session's clock-buffer pattern.
 pub fn find_buffers_with(libs: &Libs, masters: &BTreeMap<String, Master>, dont_use: &std::collections::BTreeSet<String>, exclude_clock_buffers: bool, pattern: &ClockPattern) -> Result<Buffers, Stop> {
-    let BufferList { cells: list, by_site, by_footprint, sorted_vt, vt } = get_buffer_list_with(libs, masters, dont_use, exclude_clock_buffers, pattern)?;
+    let BufferList { cells: list, by_site, by_footprint, sorted_vt, vt, .. } = get_buffer_list_with(libs, masters, dont_use, exclude_clock_buffers, pattern)?;
     let vt_category_count = sorted_vt.len();
     // "Pick the second most leaky VT for multiple VTs"; the only one with one.
-    let best_vt = match sorted_vt.len() {
-        0 => None,
-        1 => Some(sorted_vt[0].index),
-        n => Some(sorted_vt[n - 2].index),
-    };
+    let best_vt = best_buffer_vt(&sorted_vt);
 
     // findBuffers: the footprint.
     let mut best_footprint: Option<&str> = None;
@@ -692,6 +722,18 @@ pub fn compute_slew_shape_factor(lib: &Library) -> Result<f32, Stop> {
 mod tests {
     use super::*;
     use vyges_sta::liberty_parse::parse;
+
+    /// Rule (`findBuffers` / `filterHoldBuffers`, OpenROAD #12236): one identified VT filters
+    /// nothing; with several, the buffers take the second most leaky, hold buffers the least.
+    #[test]
+    fn one_identified_vt_filters_nothing() {
+        let c = |i: u32| VtCategory { index: i, name: format!("v{i}") };
+        assert_eq!(best_buffer_vt(&[c(1)]), None);
+        assert_eq!(best_hold_vt(&[c(1)]), None);
+        assert_eq!(best_buffer_vt(&[c(1), c(2), c(3)]), Some(2));
+        assert_eq!(best_hold_vt(&[c(1), c(2), c(3)]), Some(1));
+        assert_eq!(best_buffer_vt(&[]), None);
+    }
 
     fn lib(text: &str) -> Libs {
         Libs { libs: vec![Library::read(&parse(text).unwrap()).unwrap()], ..Default::default() }
