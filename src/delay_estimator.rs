@@ -383,7 +383,7 @@ fn lookup_arc_delay_and_slew(libs: &Libs, arc: &SelectedArc, input_slew: f32, lo
 }
 
 /// `LibertyPort::capacitance()`: the largest of its values, 0 without any.
-fn port_capacitance(cell: &Cell, port: &str) -> f32 {
+pub(crate) fn port_capacitance(cell: &Cell, port: &str) -> f32 {
     let Some(p) = cell.port(port) else { return 0.0 };
     let mut max: Option<f32> = None;
     for rf in &p.capacitance {
