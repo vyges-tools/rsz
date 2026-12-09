@@ -124,6 +124,17 @@ pub struct Ctx<'a, 'g> {
     pub limits: &'a Limits,
     pub dbu: i32,
     pub rc: WireRc,
+    /// The search of `graph`, which a clock-scoped slew limit reads the loads' clocks from
+    /// (`Resizer::maxInputSlew(pin)` takes `clockSlewLimit(pin)` too). `None` where no such limit
+    /// can be set (the command refuses one).
+    pub search: Option<&'a vyges_sta::search::Search<'a, 'g>>,
+}
+
+impl Ctx<'_, '_> {
+    /// `Resizer::clockSlewLimit(pin, scene)` of load `pin`: INF without a search or a clock limit.
+    fn load_clock_slew_limit(&self, pin: usize) -> f32 {
+        self.search.map_or(INF, |s| timing::clock_slew_limit_both(self.limits, s, pin, self.graph.ideal_clock.contains(&pin)))
+    }
 }
 
 impl Ctx<'_, '_> {
@@ -183,7 +194,7 @@ impl BufferedNet {
             if let (Some(p), Some(lp)) = (scene_lib.cells.get(cell).and_then(|c| c.port(port)), link_lib.cells.get(cell).and_then(|c| c.port(port))) {
                 node.cap = p.capacitance[RISE][MAX].max(p.capacitance[FALL][MAX]);
                 node.fanout = lp.fanout_load.or(link_lib.default_fanout_load).unwrap_or(0.0);
-                node.max_load_slew = timing::max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, ctx.limits);
+                node.max_load_slew = timing::max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, ctx.limits).min(ctx.load_clock_slew_limit(pin));
             }
         } else if is_port(ctx.graph, pin) {
             if let Some(c) = ctx.sdc.port_pin_cap.get(&ctx.graph.vname(pin)) {
@@ -193,7 +204,7 @@ impl BufferedNet {
                     }
                 }
             }
-            node.max_load_slew = top_port_max_input_slew(ctx.limits);
+            node.max_load_slew = top_port_max_input_slew(ctx.limits).min(ctx.load_clock_slew_limit(pin));
         }
         self.push(node)
     }
@@ -470,8 +481,8 @@ pub fn trace_steiner(tree: &Tree, drvr_name: &str, out: &mut Vec<String>) {
 
 /// `Resizer::maxInputSlew(pin, scene)` of a top-level port (OpenROAD #12600 at the b6cfa691 pin;
 /// before it, INF): the design's `set_max_transition`, then the port's own, the smaller of those
-/// set and positive (`CheckSlews`' sources). A port's own limit is refused at the SDC read, and a
-/// clock slew limit too, so the design's is the one read here.
+/// set and positive (`CheckSlews`' sources). A port's own limit is refused at the SDC read, so the
+/// design's is the one read here; the load constructor adds the clock-scoped limit.
 pub fn top_port_max_input_slew(limits: &Limits) -> f32 {
     match limits.design_max_transition {
         Some(l) if l > 0.0 => INF.min(l),
@@ -514,5 +525,32 @@ mod tests {
         let t = Tree { deg: 2, branch: vec![(0, 0, 1), (5, 0, 1), (0, 0, 1)], pinlocs: vec![("a".into(), 0, 0), ("b".into(), 5, 0), ("c".into(), 0, 0)], drvr_pt: Some(0) };
         assert_eq!(t.pins(0), Some(vec!["a", "c"]));
         assert_eq!(t.pins(2), None, "a Steiner point at a pin's location still has no pins");
+    }
+
+    // Rule (`Resizer::maxInputSlew(pin, scene)` of a load, OpenROAD #12554): a load's slew limit
+    // is its port's (here none: INF) or, when tighter, `clockSlewLimit(pin)` — the smaller edge of
+    // the clock-scoped limits of its clocks, the data-path limit on a data pin and the clock-path
+    // limit on an ideal clock pin. Without the search (no clock limit can be set) it is the port's.
+    #[test]
+    fn a_load_takes_the_clock_slew_limit_of_its_clocks() {
+        use crate::timed_fixture as fx;
+        let libs = crate::preamble::Libs { libs: vec![fx::library()], scenes: vec!["default".into()], ..Default::default() };
+        let (netlist, sdc) = (fx::netlist(), fx::sdc());
+        let g = fx::graph(&libs.libs, &netlist, &sdc);
+        let s = fx::search(&g, &sdc);
+        let env = vyges_sta::graph::SdcEnv::default();
+        let mut limits = Limits::default();
+        limits.clock_slew_limits.insert("c".into(), [[Some(0.3e-9), Some(0.3e-9)], [Some(0.25e-9), Some(0.2e-9)]]);
+        let rc = WireRc { h_res: 0.0, v_res: 0.0, h_cap: 0.0, v_cap: 0.0 };
+        let max_load_slew = |search: Option<&vyges_sta::search::Search<'_, '_>>, pin: usize| {
+            let ctx = Ctx { graph: &g, libs: &libs, sdc: &env, limits: &limits, dbu: 1000, rc, search };
+            let mut bn = BufferedNet { nodes: Vec::new(), layers: None };
+            let n = bn.load(&ctx, (0, 0), pin);
+            bn.nodes[n].max_load_slew
+        };
+        let (d2, ck2) = (fx::vertex(&g, "f2/D", false), fx::vertex(&g, "f2/CLK", false));
+        assert_eq!(max_load_slew(Some(&s), d2), 0.2e-9, "the smaller data-path edge");
+        assert_eq!(max_load_slew(Some(&s), ck2), 0.3e-9, "an ideal clock pin: the clock-path limit");
+        assert_eq!(max_load_slew(None, d2), INF);
     }
 }

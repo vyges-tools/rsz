@@ -4302,7 +4302,7 @@ fn rebuffer_make_buffered_net(plan: &PlanTimer<'_, '_, '_>, drvr_pin: &str) -> R
         return Ok(None);
     }
     let Some(shape) = design.net_shape(&g.netlist.nets[net].name, &g.vname(drvr)) else { return Ok(None) };
-    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
+    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: plan.ss.first() };
     crate::buffered_net::make_buffered_net(&bctx, &shape)
 }
 

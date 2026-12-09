@@ -660,7 +660,7 @@ fn estimate_input_slew_impact(ctx: &Ctx<'_>, t: &Timer<'_, '_>, load: usize, old
 fn make_buffered_net(ctx: &Ctx<'_>, t: &Timer<'_, '_>, drvr: usize) -> Option<(BufferedNet, usize)> {
     let net = t.g.vertex_net[drvr]?;
     let shape = (t.steiner)(&t.g.netlist.nets[net].name, &t.g.vname(drvr))?;
-    let bctx = buffered_net::Ctx { graph: t.g, libs: ctx.libs, sdc: ctx.sdc, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
+    let bctx = buffered_net::Ctx { graph: t.g, libs: ctx.libs, sdc: ctx.sdc, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: Some(t.search) };
     buffered_net::make_buffered_net(&bctx, &shape).ok().flatten()
 }
 
@@ -770,7 +770,7 @@ fn estimate_slews_after_buffer_removal(ctx: &Ctx<'_>, t: &Timer<'_, '_>, p: &Sla
     let buffer_drvr = *t.index.get(&format!("{}/{}", p.inst, output.name))?;
     let (tree1, root1) = make_buffered_net(ctx, t, p.prev)?;
     let (tree2, root2) = make_buffered_net(ctx, t, buffer_drvr)?;
-    let bctx = buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.sdc, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
+    let bctx = buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.sdc, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: Some(t.search) };
     // One arena: the outer tree, then the inner tree's nodes shifted after it.
     let mut stitched = tree1.clone();
     let offset = stitched.nodes.len();
@@ -853,7 +853,7 @@ mod tests {
         let sdc = vyges_sta::graph::SdcEnv::default();
         let limits = Limits::default();
         let rc = buffered_net::WireRc { h_res: 2.0e5, v_res: 1.0e5, h_cap: 1.0e-10, v_cap: 2.0e-10 };
-        f(&buffered_net::Ctx { graph: &g, libs: &libs, sdc: &sdc, limits: &limits, dbu: 1000, rc })
+        f(&buffered_net::Ctx { graph: &g, libs: &libs, sdc: &sdc, limits: &limits, dbu: 1000, rc, search: None })
     }
 
     // Rule (passesFanoutGuard): with a timer limit (0 < limit < INF) the fanout plus the buffer's

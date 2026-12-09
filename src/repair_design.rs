@@ -1423,7 +1423,7 @@ fn make_fanout_repeater<'g>(repeater_loads: &mut Vec<String>, repeater_inputs: &
     };
     // `corner_` is the command scene here (set just before makeRegionRepeaters). An unresized
     // repeater (`resize` false) reads nothing off the graph: the outer graphs stand in.
-    let bctx = buffered_net::Ctx { graph: &graphs[0], libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[0] };
+    let bctx = buffered_net::Ctx { graph: &graphs[0], libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[0], search: None };
     let walk = Walk {
         ctx: &bctx,
         sizing: ctx.sizing,
@@ -1781,7 +1781,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
         // RepairDesign::repairNet(bnet, drvr_pin, max_cap, max_length, corner).
         trace.ran(&["w", "wsplit", "wquad", "wbuf", "wexit", "j", "jexit", "l", "wpost", "rep", "rtsd", "rts", "repd"]);
         repaired_net = true;
-        let bctx = buffered_net::Ctx { graph: g, libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[corner] };
+        let bctx = buffered_net::Ctx { graph: g, libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[corner], search: None };
         let walk = Walk {
             ctx: &bctx,
             sizing: ctx.sizing,
@@ -2045,7 +2045,7 @@ fn make_buffered_net(design: &dyn Design, g: &Graph<'_>, drvr: usize, net: &str,
     let shape = design.net_shape(net, &g.vname(drvr));
     match (builder_of(shape.as_ref()), shape) {
         (Builder::Groute, Some(buffered_net::NetShape::Groute(route))) => {
-            let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner] };
+            let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None };
             buffered_net::make_buffered_net_groute(&bctx, &route)
         }
         (Builder::Steiner, Some(buffered_net::NetShape::Steiner(tree))) => Ok(steiner_buffered_net(&tree, g, drvr, corner, ctx, trace)),
@@ -2084,7 +2084,7 @@ fn steiner_buffered_net(tree: &buffered_net::Tree, g: &Graph<'_>, drvr: usize, c
     if !trace.off {
     buffered_net::trace_steiner(tree, &g.vname(drvr), &mut trace.lines);
     }
-    let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner] };
+    let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None };
     buffered_net::make_buffered_net_steiner(&bctx, tree)
 }
 

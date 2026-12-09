@@ -1232,7 +1232,7 @@ fn probe_rebuffer(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &
         return RebufProbe::Skip;
     }
     let net_name = &g.netlist.nets[net].name;
-    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
+    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: ss.first() };
     let Some((bn, root)) = design.net_shape(net_name, &g.vname(drvr)).and_then(|shape| crate::buffered_net::make_buffered_net(&bctx, &shape).ok().flatten()) else {
         return RebufProbe::Warn(format!("[WARNING RSZ-0075] makeBufferedNet failed for driver {}", g.vname(drvr)));
     };
@@ -1331,10 +1331,11 @@ fn vertex_at(g: &Graph<'_>, pin: &str, driver: bool) -> Option<usize> {
     g.vertices_named(v).find(|&u| g.vertices[u].is_driver == driver)
 }
 
-fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr: usize, nodes: &mut Vec<rebuffer::Node>, failed: &mut Option<String>) -> Option<usize> {
+#[allow(clippy::too_many_arguments)]
+fn import_buffer_tree<'a, 'g>(ctx: &'a Ctx<'_>, g: &'a Graph<'g>, search: Option<&'a Search<'a, 'g>>, design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr: usize, nodes: &mut Vec<rebuffer::Node>, failed: &mut Option<String>) -> Option<usize> {
     let net = g.vertex_net[drvr]?;
     let net_name = &g.netlist.nets[net].name;
-    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc };
+    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search };
     let (bn, root) = design.net_shape(net_name, &g.vname(drvr)).and_then(|shape| crate::buffered_net::make_buffered_net(&bctx, &shape).ok().flatten())?;
     let base = nodes.len();
     for n in &bn.nodes {
@@ -1366,7 +1367,7 @@ fn import_buffer_tree(ctx: &Ctx<'_>, g: &Graph<'_>, design: &dyn Design, removab
             continue;
         }
         let Some(bd) = out else { continue };
-        match import_buffer_tree(ctx, g, design, removable, bd, nodes, failed) {
+        match import_buffer_tree(ctx, g, search, design, removable, bd, nodes, failed) {
             Some(inner) => {
                 let nd = &mut nodes[k];
                 nd.kind = rebuffer::Kind::Buffer { cell: cell_name.to_string(), r: inner };
@@ -1536,7 +1537,7 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
     let drvr_pin_max_slew = if exists { (f64::from(max_slew) * (1.0 - 20.0 / 100.0)) as f32 } else { INF };
     let mut nodes = Vec::new();
     let mut failed = None;
-    let Some(root) = import_buffer_tree(ctx, g, design, removable, drvr, &mut nodes, &mut failed) else {
+    let Some(root) = import_buffer_tree(ctx, g, ss.first(), design, removable, drvr, &mut nodes, &mut failed) else {
         let fanout = g.out_edges[drvr].iter().any(|&e| matches!(g.edges[e].kind, EdgeKind::Wire));
         return FullProbe::NoTree { fanout, fanout_limit, drvr_pin_max_slew };
     };
