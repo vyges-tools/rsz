@@ -1458,6 +1458,50 @@ mod tests {
         assert_eq!(RegisterOutputReject::TransparentDataArc.name(), "transparent_data_arc");
     }
 
+    /// Rule (the arc-based register classifier, OpenROAD #12554 statetable registers): the
+    /// statetable rows are never read. A shorthand table (an `H/L` input and next state standing
+    /// for two rows, as multi-bit vendor libraries write it) classifies as its arcs do: a
+    /// clock-edge flip-flop is a register, the same shorthand at a level is a latch by its
+    /// data-to-output arc. A two-bit register whose last statetable is a scan lockup latch is
+    /// still a register through the clock-to-output arcs of both outputs.
+    #[test]
+    fn shorthand_and_lockup_statetables_classify_by_their_arcs() {
+        let t = |kind: &str| format!("{kind} (scalar) {{ values (\"0.1\") ; }}");
+        let gate = format!("{} {} {} {}", t("cell_rise"), t("cell_fall"), t("rise_transition"), t("fall_transition"));
+        let check = format!("{} {}", t("rise_constraint"), t("fall_constraint"));
+        let edge = |from: &str| format!("timing () {{ related_pin : \"{from}\" ; timing_type : rising_edge ; {gate} }}");
+        let data = |p: &str, clk: &str, kind: &str| format!("pin ({p}) {{ direction : input ; capacitance : 0.001 ; timing () {{ related_pin : \"{clk}\" ; timing_type : {kind} ; {check} }} }}");
+        let input = |p: &str| format!("pin ({p}) {{ direction : input ; capacitance : 0.001 ; }}");
+        let text = format!(
+            r#"library (st) {{ delay_model : table_lookup ; time_unit : "1ns" ; capacitive_load_unit (1, pf) ;
+            cell (HLFF) {{ statetable ("D CK", "IQ") {{ table : " -  ~R : - : N , H/L  R : - : H/L " ; }} {ck} {d}
+              pin (Q) {{ direction : output ; function : "IQ" ; {eck} }} }}
+            cell (HLLAT) {{ statetable ("D G", "IQ") {{ table : "H/L H : - : H/L , - L : - : N" ; }} {g} {dg}
+              pin (Q) {{ direction : output ; function : "IQ" ; timing () {{ related_pin : "D" ; timing_sense : positive_unate ; {gate} }} {eg} }} }}
+            cell (MBLU) {{ statetable ("D0 D1 CK", "IQ0 IQ1") {{ table : "H/L H/L R : - - : H/L H/L , - - ~R : - - : N N" ; }}
+              statetable ("IQ1 CK", "LQ") {{ table : "H/L L : - : H/L , - H : - : N" ; }} {ck} {d0} {d1}
+              pin (Q0) {{ direction : output ; function : "IQ0" ; {eck} }} pin (Q1) {{ direction : output ; function : "IQ1" ; {eck} }} }}
+            }}"#,
+            ck = "pin (CK) { direction : input ; clock : true ; capacitance : 0.001 ; }",
+            d = data("D", "CK", "setup_rising"),
+            d0 = data("D0", "CK", "setup_rising"),
+            d1 = data("D1", "CK", "setup_rising"),
+            g = input("G"),
+            dg = data("D", "G", "setup_falling"),
+            eck = edge("CK"),
+            eg = edge("G"),
+        );
+        let lib = vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap();
+        let c = |n: &str| lib.cells.get(n);
+        assert!(c("HLFF").is_some_and(|c| c.has_statetable && c.sequentials.is_empty()));
+        assert_eq!(register_output_reject_reason(c("HLFF"), Some("Q")), RegisterOutputReject::None);
+        assert!(is_flip_flop(c("HLFF")));
+        assert_eq!(register_output_reject_reason(c("HLLAT"), Some("Q")), RegisterOutputReject::TransparentDataArc);
+        assert!(!is_flip_flop(c("HLLAT")));
+        assert!(is_register_output(c("MBLU"), Some("Q0")) && is_register_output(c("MBLU"), Some("Q1")));
+        assert!(is_flip_flop(c("MBLU")));
+    }
+
     /// Rule (`TimingRole::genericRole`): a latch enable arc is a clock-to-output arc, so a latch
     /// output is rejected by its data arc (a latch arc), never by its enable arc.
     #[test]
