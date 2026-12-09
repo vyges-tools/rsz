@@ -783,6 +783,7 @@ impl<'a> CliDesign<'a> {
         parasitics: impl Into<SceneParasitics>,
         info: NetInfo,
     ) -> Self {
+        let core_rects = core_rects(db);
         CliDesign {
             db,
             rc,
@@ -800,7 +801,7 @@ impl<'a> CliDesign<'a> {
             invalid: BTreeSet::new(),
             info,
             core: None,
-            core_rects: core_rects(db),
+            core_rects,
             port_caps: PortCaps::new(),
             propagated: false,
             journal: Vec::new(),
