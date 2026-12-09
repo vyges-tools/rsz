@@ -1712,4 +1712,39 @@ mod tests {
         assert!(!keeps("BIGBUF", "FFS"));
         assert!(keeps("BIGBUF", "FF"));
     }
+
+    /// Rule (`Resizer::driveResistance` of a top-level port, read by the flip-flop estimator for
+    /// a port-driven data input, OpenROAD #12554): a port with a driving cell takes the drive
+    /// resistance of the cell's `-pin` port; a port without one (`set_drive 0`, the only drive
+    /// `read_sdc` passes here) moves nothing: 0.
+    #[test]
+    fn a_driving_cell_gives_a_port_its_drive_resistance() {
+        let text = r#"library (p) { delay_model : table_lookup ; time_unit : "1ns" ; capacitive_load_unit (1, pf) ;
+            lu_table_template (t) { variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ; index_1 ("0, 1") ; index_2 ("0, 2") ; }
+            cell (DRV) { pin (A) { direction : input ; capacitance : 0.001 ; }
+              pin (Z) { direction : output ; function : "A" ; timing () { related_pin : "A" ; timing_sense : positive_unate ;
+                cell_rise (t) { values ("1, 1", "1, 1") ; } cell_fall (t) { values ("1, 1", "1, 1") ; }
+                rise_transition (t) { values ("1, 3", "5, 9") ; } fall_transition (t) { values ("1, 5", "5, 9") ; } } } }
+            cell (BUF) { pin (A) { direction : input ; capacitance : 0.001 ; } pin (Z) { direction : output ; function : "A" ; } } }"#;
+        let libs = libs_of(vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(text).unwrap()).unwrap());
+        use vyges_sta::netlist::{inst, Net, Netlist, PortDir};
+        let netlist = Netlist {
+            insts: vec![inst("b1", "BUF"), inst("b2", "BUF")],
+            ports: vec![("driven".into(), PortDir::Input), ("bare".into(), PortDir::Input)],
+            nets: vec![Net { name: "driven".into(), pins: vec![Conn::Port(0), Conn::Inst(0, "A".into())] }.into(), Net { name: "bare".into(), pins: vec![Conn::Port(1), Conn::Inst(1, "A".into())] }.into()],
+        };
+        let mut g = Graph::build(&libs.libs, &netlist).unwrap();
+        g.sdc.input_drive.insert("driven".into(), vyges_sta::graph::InputDrive { cell: "DRV".into(), from_port: Some("A".into()), to_port: "Z".into(), from_slews: [0.0; 2] });
+        let none = HashMap::new();
+        let parasitics = |_: usize| &none;
+        let (equiv, dont_use, pin_id, master_pins, limits) = (Default::default(), BTreeSet::new(), HashMap::new(), HashMap::new(), Default::default());
+        let slack = |_: usize, _: usize, _: Option<usize>| f32::INFINITY;
+        let gs = [g];
+        let t = Timer { libs: &libs, gs: &gs, ss: &[], parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: &[], pin_id: &pin_id, master_pins: &master_pins, limits: &limits, slack: &slack };
+        let g = &gs[0];
+        let port = |name: &str| (0..g.vertices.len()).find(|&v| g.is_port(v) && g.vname_is(v, name)).unwrap();
+        // The larger edge: fall, 5 ns over 2 pF.
+        assert_eq!(port_drive_resistance(&t, g, port("driven")), 5e-9f32 / 2e-12f32);
+        assert_eq!(port_drive_resistance(&t, g, port("bare")), 0.0);
+    }
 }
