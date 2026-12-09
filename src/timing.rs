@@ -42,7 +42,7 @@ pub fn user_cap_to_sta(value: f64, cap_scale: f32) -> f32 {
 
 /// Two max limits, the tighter kept: `if (exists1 && (!exists || min_max->compare(limit,
 /// limit1)))` takes `limit1` — for max, when `limit > limit1`.
-fn tighter_max(limit: Option<f32>, limit1: Option<f32>) -> Option<f32> {
+pub(crate) fn tighter_max(limit: Option<f32>, limit1: Option<f32>) -> Option<f32> {
     match (limit, limit1) {
         (Some(l), Some(l1)) if l > l1 => Some(l1),
         (Some(l), _) => Some(l),

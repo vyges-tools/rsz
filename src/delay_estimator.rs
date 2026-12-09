@@ -93,6 +93,8 @@ pub struct SideLoad {
     pub pin: String,
     pub slack: f32,
     pub weight: f32,
+    /// A pin of the target instance itself (another input of the cell on the same net).
+    pub on_target: bool,
 }
 
 /// `FaninSideNet`: one input net of the target instance and its other loads.
@@ -785,9 +787,24 @@ impl Reader<'_, '_> {
         let Some(target_cell) = self.cell(&target.arc.cell) else { return };
         let selected_input_port = arc_set_of(target_cell, target.arc.set).from.clone();
         let selected_fanin_pin = (context.target_stage_index >= 1).then(|| context.path_stages[context.target_stage_index - 1].driver_pin.clone());
+        context.fanin_side_nets = self.collect_side_nets(target_inst, options, Some(&selected_input_port), selected_fanin_pin.as_deref());
+    }
+
+    /// `DelayEstimator::collectFaninSideNets(inst)`: [`Self::collect_side_nets`] with no selected
+    /// arc — every input net of the instance and all its other loads, the instance's own included
+    /// (marked `on_target`). Empty for an instance this netlist does not have.
+    pub fn collect_fanin_side_nets(&self, inst_name: &str, options: &FaninSideLoadOptions<'_>) -> Vec<FaninSideNet> {
+        match self.g.netlist.insts.iter().position(|i| i.0 == inst_name) {
+            Some(k) => self.collect_side_nets(k, options, None, None),
+            None => Vec::new(),
+        }
+    }
+
+    /// `collectSideNets(target_inst, options, selected_input_pin, selected_fanin_pin)`.
+    fn collect_side_nets(&self, target_inst: usize, options: &FaninSideLoadOptions<'_>, selected_input_port: Option<&str>, selected_fanin_pin: Option<&str>) -> Vec<FaninSideNet> {
         let nl: &vyges_sta::netlist::Netlist = &self.g.netlist;
         let (inst_name, link_name) = (&nl.insts[target_inst].0, &nl.insts[target_inst].1);
-        let Some(link) = self.libs.link_cell(link_name) else { return };
+        let Some(link) = self.libs.link_cell(link_name) else { return Vec::new() };
         let id = |name: &str| self.pin_id.get(name).copied().unwrap_or(u64::MAX);
         // `network->net(pin)`: the vertex's net (a load vertex for an input, else the driver's).
         let net_of = |pin: &str| self.vertex_of(pin, false).or_else(|| self.vertex_of(pin, true)).and_then(|v| self.g.vertex_net[v]);
@@ -803,7 +820,7 @@ impl Reader<'_, '_> {
                 continue;
             }
             let Some(net) = net_of(&input_pin) else { continue };
-            let selected_arc = *port_name == selected_input_port && selected_fanin_pin.as_deref().is_some_and(|f| net_of(f) == Some(net));
+            let selected_arc = selected_input_port == Some(port_name.as_str()) && selected_fanin_pin.is_some_and(|f| net_of(f) == Some(net));
             let mut delay_per_cap = 0.0;
             if !selected_arc {
                 // `network->drivers(net)`, a `PinSet`: its first pin by id.
@@ -837,14 +854,15 @@ impl Reader<'_, '_> {
                 if delay_inf(slack) {
                     continue;
                 }
-                loads.push(SideLoad { weight: side_load_weight(&pin, options), pin, slack });
+                let on_target = pin.rsplit_once('/').is_some_and(|(i, _)| i == inst_name.as_str());
+                loads.push(SideLoad { weight: side_load_weight(&pin, options), pin, slack, on_target });
             }
             if loads.is_empty() {
                 continue;
             }
             nets.push(FaninSideNet { input_port: port_name.clone(), input_cap: port_capacitance(link, port_name), delay_per_cap, selected_arc, loads });
         }
-        context.fanin_side_nets = nets;
+        nets
     }
 
     /// `collectOppositeRfArcs`: over the driver's in-edges (as the graph iterates them) from the
@@ -1078,10 +1096,29 @@ fn apply_fanin_side_loss(context: &EstimatorContext, candidate_scene_cell: &Cell
     if context.fanin_side_nets.is_empty() {
         return;
     }
+    let side = fanin_side_loss(&context.fanin_side_nets, candidate_scene_cell, selected_fanin_delay_delta, selected_fanin_slew_delta, false);
+    if side.side_paths == 0 {
+        return;
+    }
+    charge_side_loss(context, side.side_paths, side.loss, side.worst_slack_after, estimate);
+}
+
+/// `DelayEstimator::FaninSideLoss`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaninSideLoss {
+    pub loss: f32,
+    pub worst_slack_after: f32,
+    pub side_paths: i32,
+}
+
+/// `DelayEstimator::faninSideLoss(side_nets, candidate_scene_cell, delay_delta, slew_delta,
+/// skip_target_loads)`: the loads' summed loss below zero slack and their worst slack after;
+/// with `skip_target_loads` the loads on the target instance itself are left out.
+pub fn fanin_side_loss(side_nets: &[FaninSideNet], candidate_scene_cell: &Cell, selected_fanin_delay_delta: f32, selected_fanin_slew_delta: f32, skip_target_loads: bool) -> FaninSideLoss {
     let mut loss = 0.0f32;
     let mut worst_slack_after = f32::INFINITY;
     let mut side_paths = 0;
-    for side_net in &context.fanin_side_nets {
+    for side_net in side_nets {
         let mut delay_delta = selected_fanin_delay_delta;
         let mut slew_delta = selected_fanin_slew_delta;
         if !side_net.selected_arc {
@@ -1096,16 +1133,16 @@ fn apply_fanin_side_loss(context: &EstimatorContext, candidate_scene_cell: &Cell
         }
         delay_delta += SIDE_SLEW_DELAY_FACTOR * slew_delta.max(0.0);
         for side in &side_net.loads {
+            if side.on_target && skip_target_loads {
+                continue;
+            }
             let slack_after = side.slack - delay_delta;
             loss += side.weight * (side.slack.min(0.0) - slack_after.min(0.0));
             worst_slack_after = worst_slack_after.min(slack_after);
             side_paths += 1;
         }
     }
-    if side_paths == 0 {
-        return;
-    }
-    charge_side_loss(context, side_paths, loss, worst_slack_after, estimate);
+    FaninSideLoss { loss, worst_slack_after, side_paths }
 }
 
 /// `estimateWindow`: the window's stages from the fanin neighbour on table-modelled — the
@@ -1389,7 +1426,7 @@ mod tests {
     fn fanin_side_loss_charges_each_side_load() {
         let mut ctx = EstimatorContext::new(1);
         ctx.fanin_side_loss_weight = 2.0;
-        let load = |slack: f32, weight: f32| SideLoad { pin: "x/A".into(), slack, weight };
+        let load = |slack: f32, weight: f32| SideLoad { pin: "x/A".into(), slack, weight, on_target: false };
         ctx.fanin_side_nets = vec![
             FaninSideNet { input_port: "A".into(), input_cap: 0.0, delay_per_cap: 0.0, selected_arc: true, loads: vec![load(0.5, 1.0), load(-1.0, 0.5)] },
             FaninSideNet { input_port: "B".into(), input_cap: 0.0, delay_per_cap: 0.0, selected_arc: true, loads: vec![load(-5.0, 1.0)] },
@@ -1445,7 +1482,7 @@ mod tests {
     fn moved_loads_are_charged_like_side_loads() {
         let mut ctx = EstimatorContext::new(1);
         (ctx.fanin_side_loss_weight, ctx.side_slack_floor, ctx.side_floor_margin) = (2.0, -10.0, 1.0);
-        let load = |slack: f32, weight: f32| SideLoad { pin: "x/A".into(), slack, weight };
+        let load = |slack: f32, weight: f32| SideLoad { pin: "x/A".into(), slack, weight, on_target: false };
         let mut e = make_estimate(5.0, 3.0);
         charge_moved_loads(&ctx, &[], 1.0, &mut e);
         assert_eq!((e.side_paths_evaluated, e.side_loss), (0, 0.0));

@@ -1,8 +1,10 @@
-//! `SequentialTimingEstimator`: the setup and hold checks at a flip-flop target's constrained
-//! inputs, captured from the timer once (`prepare`), then each candidate cell's effect on them
-//! scored from the Liberty tables alone (`estimate`): the candidate's input capacitance moves the
-//! delay and slew of the gate driving each input, and its check tables move the margin. A Q-path
-//! size or VT swap pays for the slack the checks lose.
+//! `SequentialTimingEstimator` (OpenROAD #12554): a flip-flop swap scored on every setup timing
+//! point of the cell — the setup checks of its constrained inputs and the setup paths its outputs
+//! launch — captured from the timer once (`prepare`), then each candidate cell replayed from the
+//! Liberty tables alone (`estimate`): its input capacitances move the drivers of its input nets,
+//! its clock-to-output arcs move the paths it launches, and its check tables move the margins.
+//! The score is the change of the cell's worst setup slack or, when that does not drop, the
+//! target's own gain bounded by the change of the points' summed negative slack.
 //!
 //! The functions are the reference's, in its order. `prepare` reads every scene's graph and
 //! search after a timer update; `estimate` reads only the libraries and the prepared state.
@@ -10,19 +12,19 @@
 use std::collections::{BTreeSet, HashMap};
 
 use vyges_sta::graph::{EdgeKind, Graph, NetParasitics};
-use vyges_sta::liberty::{ArcSet, Cell, Direction, Model, Role};
+use vyges_sta::liberty::{ArcSet, Cell, Direction, Model, Role, MAX};
+use vyges_sta::netlist::Conn;
 use vyges_sta::search::{CheckEnd, Path, Search};
 use vyges_sta::table::{AxisVar, Table};
 
-use crate::delay_estimator::{arc_sets_for_ref_ports, find_matching_arc, gate_delay_and_slew, min_max_compare, ContextOptions, DelayStageState, PathPin, Reader};
+use crate::delay_estimator::{arc_sets_for_ref_ports, fanin_side_loss, find_matching_arc, gate_delay_and_slew, min_max_compare, ContextOptions, FaninSideLoadOptions, FaninSideNet, OutputSlewMergeArc, PathPin, Reader};
 use crate::preamble::Libs;
 
-/// A side check's slack loss counts fully at or below zero slack and fades out over this much
-/// slack (`kSideSlackWeightCutoff`).
-pub const SIDE_SLACK_WEIGHT_CUTOFF: f64 = 10.0e-12;
-/// The rounding allowance before a side check counts as a new violation
-/// (`kSideSlackViolationTolerance`).
-pub const SIDE_SLACK_VIOLATION_TOLERANCE: f64 = 0.001e-12;
+/// A check the estimator cannot model is skipped when its slack is at least this: a cell swap
+/// moves a check margin by a few picoseconds at most (`kUnscoredCheckSlackGuard`).
+pub const UNSCORED_CHECK_SLACK_GUARD: f32 = 25.0e-12;
+/// A worst slack that moves by less than this is unchanged (`kWorstSlackTolerance`).
+pub const WORST_SLACK_TOLERANCE: f64 = 1.0e-15;
 
 /// A gate timing model: the arc (set, arc) of a scene cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,24 +38,81 @@ pub struct GateModelRef {
 /// A check timing model: the check arc (set, arc) of a scene cell.
 pub type CheckModelRef = GateModelRef;
 
-/// `PreparedInputTiming`: one constrained input (the data or the clock side of a check) — its
-/// slew, its connected input capacitance now and per candidate, and the gate driving it.
+/// `PinDriver`: what drives a prepared pin, which decides how its timing moves with the input
+/// capacitance a candidate connects to the pin's net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinDriver {
+    /// No driver model: the timing holds only for an unchanged load.
+    #[default]
+    Unmodeled,
+    /// An ideal clock: the timing never moves.
+    IdealClock,
+    /// A gate: its table models replay the load change.
+    Gate,
+    /// A top-level port: its drive resistance moves the arrival with the load; the slew stays.
+    TopLevelPort,
+    /// An output of the flip-flop itself: each candidate's clock-to-output model replays it.
+    OwnClkToQ,
+}
+
+impl PinDriver {
+    /// The printer's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            PinDriver::Unmodeled => "unmodeled",
+            PinDriver::IdealClock => "ideal",
+            PinDriver::Gate => "gate",
+            PinDriver::TopLevelPort => "port",
+            PinDriver::OwnClkToQ => "own",
+        }
+    }
+}
+
+/// The numbers of a driver's stage that the estimates replay (`DelayStageState`'s).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DriverStage {
+    pub input_slew: f32,
+    pub load_cap: f32,
+    pub current_model_delay: f32,
+    pub current_model_slew: f32,
+    pub output_slew_merge_arcs: Vec<OutputSlewMergeArc>,
+}
+
+/// `PreparedPinTiming`: the timing at a pin of the flip-flop and the models that replay it for
+/// each candidate.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PreparedInputTiming {
-    pub mm: usize,
-    pub driver: Option<DelayStageState>,
-    /// The driver's selected arc's model, then each output-slew merge arc's.
+pub struct PreparedPinTiming {
+    /// `min_max`; none for a timing never prepared (the printer's `-`).
+    pub mm: Option<usize>,
+    pub driver: PinDriver,
+    /// `Gate` and `OwnClkToQ`: the driver's stage at the current load.
+    pub driver_stage: DriverStage,
+    /// `Gate`: the stage arc's model, then each slew merge arc's.
     pub driver_gate_models: Vec<Option<GateModelRef>>,
+    /// `OwnClkToQ`: each candidate's clock-to-output model, in candidate order.
+    pub candidate_clk_to_q_models: Vec<Option<GateModelRef>>,
     pub candidate_connected_input_caps: Vec<f32>,
     pub current_connected_input_cap: f32,
     pub slew: f32,
     pub delay_derate: f32,
-    pub ideal_clock: bool,
+    /// `TopLevelPort`: the port's drive resistance.
+    pub port_drive_resistance: f32,
 }
 
-impl PreparedInputTiming {
-    fn new(mm: usize, slew: f32, candidates: usize) -> PreparedInputTiming {
-        PreparedInputTiming { mm, driver: None, driver_gate_models: Vec::new(), candidate_connected_input_caps: vec![0.0; candidates], current_connected_input_cap: 0.0, slew, delay_derate: 1.0, ideal_clock: false }
+impl Default for PreparedPinTiming {
+    fn default() -> Self {
+        PreparedPinTiming {
+            mm: None,
+            driver: PinDriver::Unmodeled,
+            driver_stage: DriverStage::default(),
+            driver_gate_models: Vec::new(),
+            candidate_clk_to_q_models: Vec::new(),
+            candidate_connected_input_caps: Vec::new(),
+            current_connected_input_cap: 0.0,
+            slew: 0.0,
+            delay_derate: 1.0,
+            port_drive_resistance: 0.0,
+        }
     }
 }
 
@@ -61,53 +120,132 @@ impl PreparedInputTiming {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedSetupHoldCheck {
     pub mm: usize,
-    pub data: PreparedInputTiming,
-    pub clock: PreparedInputTiming,
-    pub clock_check_slew_input: Option<PreparedInputTiming>,
+    pub data: PreparedPinTiming,
+    pub clock: PreparedPinTiming,
+    /// A data input the flip-flop drives itself: the clock input on the launch side of that path.
+    pub own_launch_clock: Option<PreparedPinTiming>,
+    pub clock_check_slew_input: Option<PreparedPinTiming>,
     pub candidate_check_models: Vec<Option<CheckModelRef>>,
     pub related_out_cap: f32,
     pub baseline_check_margin: f32,
     pub check_derate: f32,
     pub baseline_slack: f64,
     pub setup: bool,
-    /// The end's data and clock pins and transitions and its scene (for the trace).
-    pub data_pin: String,
-    pub data_rf: usize,
-    pub clock_pin: String,
-    pub clock_rf: usize,
-    pub scene: usize,
+    /// A path-delay end that ignores clock latency: the capture clock's arrival is not in its
+    /// required time.
+    pub ignore_clock_latency: bool,
+    /// A setup check of a capture-cell target's endpoint, one of the target's own points.
+    pub gain_check: bool,
 }
 
-/// `SequentialTimingEstimator`: the prepared flip-flop timing (`PreparedFlipFlopTiming`).
+/// `PreparedLaunch`: one timed setup path an output of the flip-flop launches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedLaunch {
+    pub baseline_slack: f64,
+    pub output_pin: String,
+    pub launch_clock: PreparedPinTiming,
+    /// `Unmodeled` (never prepared) for a path segmented at the output.
+    pub clk_to_q: PreparedPinTiming,
+}
+
+/// `FlipFlopKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlipFlopKind {
+    /// The single-bit flip-flop that launches a path-driver target's path.
+    LaunchCell,
+    /// The single-bit flip-flop that captures a capture-cell target's endpoint.
+    CaptureCell,
+    /// A register bank, nominated by either kind of target.
+    Bank,
+}
+
+impl FlipFlopKind {
+    /// The enum's value, as the printer gives it.
+    pub fn index(self) -> u8 {
+        match self {
+            FlipFlopKind::LaunchCell => 0,
+            FlipFlopKind::CaptureCell => 1,
+            FlipFlopKind::Bank => 2,
+        }
+    }
+}
+
+/// `SideSlackRules`: the side slack floor of the path-driver moves and the setup slack the repair
+/// aims for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SideSlackRules {
+    pub side_slack_floor: f32,
+    pub side_floor_margin: f32,
+    pub fanin_side_loss_weight: f32,
+    /// The flip-flop estimator counts a point below this slack as failing.
+    pub slack_margin: f32,
+}
+
+impl Default for SideSlackRules {
+    fn default() -> Self {
+        SideSlackRules { side_slack_floor: f32::NEG_INFINITY, side_floor_margin: 1.0, fanin_side_loss_weight: 1.0, slack_margin: 0.0 }
+    }
+}
+
+impl SideSlackRules {
+    /// `sideSlackFloor(gain)`.
+    pub fn side_slack_floor_for(&self, gain: f32) -> f32 {
+        self.side_slack_floor - self.side_floor_margin * gain.max(0.0)
+    }
+}
+
+/// `InputNetLoads`: the other loads of a swapped cell's input nets, and each candidate's cell in
+/// the scene (by name, with the scene) whose input capacitances slow their drivers.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InputNetLoads {
+    pub side_nets: Vec<FaninSideNet>,
+    pub scene: usize,
+    pub candidate_scene_cells: Vec<Option<String>>,
+}
+
+/// `SequentialTimingEstimator` with its `PreparedFlipFlopTiming`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequentialTimingEstimator {
-    /// The candidate cells: the target's own, and its swappable and VT-equivalent flip-flops, by
-    /// name (the reference keeps a pointer-ordered set; its order reaches no value — `estimate`
-    /// finds a cell in it).
+    pub kind: FlipFlopKind,
+    /// The candidates in the reference's `std::set<LibertyCell*>` order, approximated by library
+    /// read order, then the cell's place in its library file (see [`candidate_cells`]).
     pub candidates: Vec<String>,
     pub checks: Vec<PreparedSetupHoldCheck>,
-    pub prepare_failure_reason: &'static str,
-    /// The constrained data ports, in the order they were visited (for the trace).
-    pub data_ports: Vec<String>,
+    pub prepare_failure: &'static str,
+    pub rules: SideSlackRules,
+    pub launches: Vec<PreparedLaunch>,
+    /// A path-driver target's output: the paths it launches are the target's.
+    pub target_pin: Option<String>,
+    pub input_nets: InputNetLoads,
+    pub keeps_output_limits: Vec<bool>,
+    pub side_pins: Vec<String>,
+    /// The constrained pins, the timed outputs and the gain pin, once the checks were prepared
+    /// (the printer's `spins` line).
+    pub prepared_pins: Option<(Vec<String>, Vec<String>, Option<String>)>,
 }
 
 /// `SequentialTimingEstimator::Result`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SequentialResult {
     pub legal: bool,
-    pub weighted_side_slack_loss: f32,
-    pub max_side_slack_loss: f32,
+    /// The score, in seconds.
+    pub gain: f32,
+    /// The change of the worst setup slack over the cell's timing points.
+    pub worst_gain: f32,
+    /// The change of the worst setup slack at the target's own points.
+    pub target_gain: f32,
     pub reason: &'static str,
 }
 
 impl SequentialResult {
     fn reject(reason: &'static str) -> SequentialResult {
-        SequentialResult { legal: false, weighted_side_slack_loss: 0.0, max_side_slack_loss: 0.0, reason }
+        SequentialResult { legal: false, gain: 0.0, worst_gain: 0.0, target_gain: 0.0, reason }
     }
 }
 
 /// What `prepare` reads: the libraries, every scene's graph, search and parasitics, and what the
-/// driver's `buildContext` needs (the equivalent cells, the dont_use list, pin ids, master pins).
+/// driver's `buildContext` needs (the equivalent cells, the dont_use list, pin ids, master pins),
+/// and the constraints' limits.
 pub struct Timer<'a, 's, 'g> {
     pub libs: &'a Libs,
     pub gs: &'a [Graph<'g>],
@@ -118,6 +256,21 @@ pub struct Timer<'a, 's, 'g> {
     pub clock_pins: &'a [BTreeSet<usize>],
     pub pin_id: &'a HashMap<String, u64>,
     pub master_pins: &'a HashMap<String, Vec<String>>,
+    pub limits: &'a crate::timing::Limits,
+    /// `Sta::slack(vertex[, rf], max)` over the scenes, of a vertex of that scene's graph.
+    pub slack: &'a dyn Fn(usize, usize, Option<usize>) -> f32,
+}
+
+/// The target `prepare` scores: the instance, its cell, the pin naming it (a path-driver
+/// target's output, or the output naming a capture-cell target), and a capture-cell target's
+/// endpoint and scene.
+pub struct TargetView<'t> {
+    pub inst: &'t str,
+    pub cell: &'t str,
+    pub pin: &'t str,
+    pub capture_cell: bool,
+    pub endpoint_pin: &'t str,
+    pub scene: Option<usize>,
 }
 
 /// `RegisterOutputReject`: why an output of a cell is not an edge-triggered register output
@@ -236,6 +389,18 @@ pub fn matching_arc(ref_set: &ArcSet, ref_arc: usize, cell: &Cell) -> Option<(us
     arc_sets_for_ref_ports(cell, ref_set).into_iter().find_map(|(si, set)| find_matching_arc(ref_set, ref_arc, set).map(|a| (si, a)))
 }
 
+/// `candidateGateModels` / `candidateCheckModels`: the model of the reference arc on each
+/// candidate's scene cell, in candidate order; none for a candidate without the arc.
+fn candidate_models(libs: &Libs, scene: usize, ref_set: &ArcSet, ref_arc: usize, candidates: &[String]) -> Vec<Option<GateModelRef>> {
+    candidates
+        .iter()
+        .map(|c| {
+            let cand = libs.scene_cell(scene, c)?;
+            matching_arc(ref_set, ref_arc, cand).map(|(set, arc)| GateModelRef { scene, cell: cand.name.clone(), set, arc })
+        })
+        .collect()
+}
+
 /// `pinCapacitance(cell, port, scene, rf, min_max, pvt)`: the scene cell's port capacitance (no
 /// PVT scaling: a scene's library is its PVT); NaN without the port, or when the value is not a
 /// finite non-negative number. (This library model keeps no "capacitance exists" flag: a port
@@ -259,6 +424,11 @@ pub fn table_delay(libs: &Libs, model: Option<&GateModelRef>, slew: f32, cap: f3
     (delay.is_finite() && out_slew.is_finite() && out_slew >= 0.0).then_some((delay, out_slew))
 }
 
+/// The vertex of pin `name` in `g` (a driver or a load, as asked).
+fn vertex_of(g: &Graph<'_>, name: &str, driver: bool) -> Option<usize> {
+    (0..g.vertices.len()).find(|&x| g.vertices[x].is_driver == driver && g.vname_is(x, name))
+}
+
 /// The pins of the net holding vertex `v`, in the net's order, each with whether it drives and
 /// whether it loads the net (`Network::isDriver` / `isLoad`: a vertex of each kind).
 fn net_pins(g: &Graph<'_>, v: usize) -> Vec<(String, bool, bool)> {
@@ -268,35 +438,66 @@ fn net_pins(g: &Graph<'_>, v: usize) -> Vec<(String, bool, bool)> {
         .iter()
         .map(|c| {
             let name = g.netlist.pin_name(c);
-            let driver = (0..g.vertices.len()).any(|x| g.vname(x) == name && g.vertices[x].is_driver);
-            let load = (0..g.vertices.len()).any(|x| g.vname(x) == name && !g.vertices[x].is_driver);
+            let driver = vertex_of(g, &name, true).is_some();
+            let load = vertex_of(g, &name, false).is_some();
             (name, driver, load)
         })
         .collect()
 }
 
-/// `prepareInputCaps`: over the input's net, every load pin of the target instance — not just
-/// the selected D or CK — its capacitance on the current cell and on each candidate, at the
-/// path's transition; usable with one driver on the net and a load port found.
-#[allow(clippy::too_many_arguments)]
-fn prepare_input_caps(t: &Timer<'_, '_, '_>, scene: usize, inst: &str, cell: &str, v: usize, path: &Path, candidates: &[String], context: &mut PreparedInputTiming) -> bool {
-    let g = &t.gs[scene];
+/// The instance of a pin's vertex, none for a top-level port.
+fn vertex_inst(g: &Graph<'_>, v: usize) -> Option<String> {
+    if !matches!(g.vertices[v].conn, Conn::Inst(..)) {
+        return None;
+    }
+    g.vname(v).rsplit_once('/').map(|(i, _)| i.to_string())
+}
+
+/// Whether a path reaches its pin through a wire (`Path::prevArc(sta)->role()->isWire()`).
+fn prev_is_wire(g: &Graph<'_>, path: &Path) -> bool {
+    path.prev.is_some_and(|prev| matches!(g.edges[prev.edge].kind, EdgeKind::Wire))
+}
+
+/// `GraphDelayCalc::edgeFromSlew` / `inputSlew`: an ideal clock pin's ideal slew, else the
+/// graph's slew at the vertex.
+fn input_slew(g: &Graph<'_>, v: usize, rf: usize, mm: usize) -> f32 {
+    if g.ideal_clock.contains(&v) {
+        crate::timing::ideal_clk_slew(g, v, rf, mm)
+    } else {
+        g.slew[v][rf][mm]
+    }
+}
+
+/// The flip-flop a swap replaces and the cells that may replace it (`FlipFlopSwap`).
+struct FlipFlopSwap<'x, 'a, 's, 'g> {
+    t: &'x Timer<'a, 's, 'g>,
+    inst: &'x str,
+    cell: &'x str,
+    candidates: &'x [String],
+}
+
+/// `prepareInputCaps`: over the pin's net, every load pin of the instance — not just the selected
+/// D or CK — its capacitance on the current cell and on each candidate, at the path's
+/// transition; usable with one driver on the net and a load port found (or the pin a driver).
+fn prepare_input_caps(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, v: usize, path: &Path, context: &mut PreparedPinTiming) -> bool {
+    let (t, g) = (swap.t, &swap.t.gs[scene]);
     let rf = path.tag.rf;
+    let mm = context.mm.unwrap_or(MAX);
     let mut drivers = 0;
     let mut found_load_port = false;
     for (pin, is_driver, is_load) in net_pins(g, v) {
         drivers += i32::from(is_driver);
         let Some((pin_inst, port)) = pin.rsplit_once('/') else { continue };
-        if pin_inst != inst || !is_load {
+        if pin_inst != swap.inst || !is_load {
             continue;
         }
         found_load_port = true;
-        context.current_connected_input_cap += pin_capacitance(t.libs, cell, port, scene, rf, context.mm);
-        for (k, candidate) in candidates.iter().enumerate() {
-            context.candidate_connected_input_caps[k] += pin_capacitance(t.libs, candidate, port, scene, rf, context.mm);
+        context.current_connected_input_cap += pin_capacitance(t.libs, swap.cell, port, scene, rf, mm);
+        for (k, candidate) in swap.candidates.iter().enumerate() {
+            context.candidate_connected_input_caps[k] += pin_capacitance(t.libs, candidate, port, scene, rf, mm);
         }
     }
-    drivers == 1 && found_load_port && context.current_connected_input_cap.is_finite()
+    drivers == 1 && (found_load_port || g.vertices[v].is_driver) && context.current_connected_input_cap.is_finite()
 }
 
 /// `PathExpanded(path)`: the path's pins root first, and its start index (the pin after a
@@ -334,28 +535,35 @@ fn expanded(search: &Search<'_, '_>, g: &Graph<'_>, v: usize, path: &Path) -> (V
     (chain.iter().map(|(v, p)| PathPin { vertex: *v, in_edge: p.prev.map(|x| (x.edge, x.arc)) }).collect(), start)
 }
 
-/// `prepareInputDriver`: the gate driving the input — `DelayEstimator::buildContext` on the
-/// driver path at the input's min/max with no window (levels 0) — its table models at the
+/// `prepareInputDriver` (`Gate`): the gate driving the input — `DelayEstimator::buildContext` on
+/// the driver path at the input's min/max with no window (levels 0) — its table models at the
 /// input transition's load and its cell-delay derate, so `estimate` can replay a load change.
-fn prepare_input_driver(t: &Timer<'_, '_, '_>, scene: usize, path: &Path, dv: usize, driver_path: &Path, context: &mut PreparedInputTiming) -> bool {
+fn prepare_input_driver(t: &Timer<'_, '_, '_>, scene: usize, path: &Path, dv: usize, driver_path: &Path, context: &mut PreparedPinTiming) -> bool {
     let (g, search) = (&t.gs[scene], &t.ss[scene]);
-    let mm = context.mm;
+    let mm = context.mm.unwrap_or(MAX);
     let (pins, start) = expanded(search, g, dv, driver_path);
     let no_slack = |_: usize, _: Option<usize>| f32::INFINITY;
     let reader = Reader { libs: t.libs, g, parasitics: (t.parasitics)(scene), scene, equiv: t.equiv, dont_use: t.dont_use, slack: &no_slack, clock_pins: &t.clock_pins[scene], pin_id: t.pin_id, master_pins: t.master_pins, mm };
     let options = ContextOptions { delay_levels: 0, use_sta_slew_bias: false, latch_data_path: None, fanin_side_loads: None, dual_rf_eval: false };
     let Ok(prepared) = reader.build_context(&pins, start, pins.len() - 1, &options) else { return false };
-    let mut stage = prepared.target().clone();
-    stage.load_cap = g.load_cap_rf(dv, (t.parasitics)(scene), path.tag.rf, mm);
-    let model = |set: usize, arc: usize| Some(GateModelRef { scene, cell: stage.arc.cell.clone(), set, arc });
-    context.driver_gate_models.push(model(stage.arc.set, stage.arc.arc));
-    let Some((delay, slew)) = table_delay(t.libs, context.driver_gate_models[0].as_ref(), stage.input_slew, stage.load_cap) else { return false };
+    let target = prepared.target().clone();
+    context.driver = PinDriver::Gate;
+    let mut stage = DriverStage { input_slew: target.input_slew, load_cap: g.load_cap_rf(dv, (t.parasitics)(scene), path.tag.rf, mm), current_model_delay: 0.0, current_model_slew: 0.0, output_slew_merge_arcs: target.output_slew_merge_arcs.clone() };
+    let model = |set: usize, arc: usize| Some(GateModelRef { scene, cell: target.arc.cell.clone(), set, arc });
+    context.driver_gate_models.push(model(target.arc.set, target.arc.arc));
+    let Some((delay, slew)) = table_delay(t.libs, context.driver_gate_models[0].as_ref(), stage.input_slew, stage.load_cap) else {
+        context.driver_stage = stage;
+        return false;
+    };
     stage.current_model_delay = delay;
     stage.current_model_slew = slew;
     for k in 0..stage.output_slew_merge_arcs.len() {
-        let (set, arc, input_slew) = (stage.output_slew_merge_arcs[k].set, stage.output_slew_merge_arcs[k].arc, stage.output_slew_merge_arcs[k].input_slew);
+        let (set, arc, merge_input_slew) = (stage.output_slew_merge_arcs[k].set, stage.output_slew_merge_arcs[k].arc, stage.output_slew_merge_arcs[k].input_slew);
         let m = model(set, arc);
-        let Some((_, merge_slew)) = table_delay(t.libs, m.as_ref(), input_slew, stage.load_cap) else { return false };
+        let Some((_, merge_slew)) = table_delay(t.libs, m.as_ref(), merge_input_slew, stage.load_cap) else {
+            context.driver_stage = stage;
+            return false;
+        };
         stage.output_slew_merge_arcs[k].current_model_slew = merge_slew;
         context.driver_gate_models.push(m);
         if min_max_compare(mm, merge_slew, stage.current_model_slew) {
@@ -367,41 +575,80 @@ fn prepare_input_driver(t: &Timer<'_, '_, '_>, scene: usize, path: &Path, dv: us
     let (e, k) = pins[pins.len() - 1].in_edge.expect("buildContext found the driver's arc");
     context.delay_derate = g.timing_derate(e, k, driver_path.tag.is_clock, mm);
     let finite = stage.load_cap.is_finite() && context.delay_derate.is_finite();
-    context.driver = Some(stage);
+    context.driver_stage = stage;
     finite
 }
 
-/// `prepareInput`: the input's check slew; an ideal clock input needs nothing more; else the
-/// connected input caps, then — through a wire from another instance's gate — that driver.
-#[allow(clippy::too_many_arguments)]
-fn prepare_input(t: &Timer<'_, '_, '_>, scene: usize, inst: &str, cell: &str, v: usize, path: &Path, check_slew: f32, mm: usize, candidates: &[String]) -> Option<PreparedInputTiming> {
+/// `prepareOwnClkToQ` (`OwnClkToQ`): a pin the flip-flop's own output drives — the clock-to-output
+/// arc of the current cell and of each candidate at the current launch slew and output load.
+/// `dv` and `driver_path` are the output's vertex and path.
+fn prepare_own_clk_to_q(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, dv: usize, driver_path: &Path, context: &mut PreparedPinTiming) -> bool {
+    let t = swap.t;
     let (g, search) = (&t.gs[scene], &t.ss[scene]);
-    let mut context = PreparedInputTiming::new(mm, check_slew, candidates.len());
+    let mm = context.mm.unwrap_or(MAX);
+    let (Some(prev), Some((cv, _))) = (driver_path.prev, search.prev_path(driver_path)) else { return false };
+    let EdgeKind::Gate { set } = g.edges[prev.edge].kind else { return false };
+    let arc_set = g.arc_set(prev.edge, set);
+    if !matches!(arc_set.role, Role::RegClkToQ | Role::RegSetClr) {
+        return false;
+    }
+    let arc = &arc_set.arcs[prev.arc];
+    let mut stage = DriverStage { input_slew: input_slew(g, cv, arc.from_rf, mm), load_cap: g.load_cap_rf(dv, (t.parasitics)(scene), driver_path.tag.rf, mm), ..DriverStage::default() };
+    let Some(cell) = g.vertices[dv].cell.as_deref().and_then(|c| t.libs.scene_cell(scene, c)) else { return false };
+    let own = GateModelRef { scene, cell: cell.name.clone(), set, arc: prev.arc };
+    let Some((delay, slew)) = table_delay(t.libs, Some(&own), stage.input_slew, stage.load_cap) else { return false };
+    stage.current_model_delay = delay;
+    stage.current_model_slew = slew;
+    context.candidate_clk_to_q_models = candidate_models(t.libs, scene, arc_set, prev.arc, swap.candidates);
+    // `timingDerateInstance(clock pin, cell_delay, data, the arc's clock transition, min_max)`.
+    context.delay_derate = g.timing_derate(prev.edge, prev.arc, false, mm);
+    context.driver = PinDriver::OwnClkToQ;
+    let finite = stage.load_cap.is_finite() && context.delay_derate.is_finite();
+    context.driver_stage = stage;
+    finite
+}
+
+/// `Resizer::driveResistance(top-level port)`: its driving cell's `-pin` port's drive resistance
+/// (the larger over the edges and min/max, one value here); none is 0.
+fn port_drive_resistance(t: &Timer<'_, '_, '_>, g: &Graph<'_>, v: usize) -> f32 {
+    match g.sdc.input_drive.get(&g.vname(v)) {
+        Some(d) => t.libs.link_cell(&d.cell).map_or(0.0, |cell| cell.drive_resistance(&d.to_port)),
+        None => 0.0,
+    }
+}
+
+/// `prepareInput`: the input's check slew; an ideal clock input needs nothing more; else the
+/// connected input caps, then — through a wire — the driver: the flip-flop itself, a top-level
+/// port at its drive resistance, or another gate. A path that does not reach the pin through a
+/// wire, or starts at another instance's pin, holds only for an unchanged load.
+fn prepare_input(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, v: usize, path: &Path, check_slew: f32, mm: usize, context: &mut PreparedPinTiming) -> bool {
+    let (t, g, search) = (swap.t, &swap.t.gs[scene], &swap.t.ss[scene]);
+    context.mm = Some(mm);
+    context.slew = check_slew;
+    context.candidate_connected_input_caps.resize(swap.candidates.len(), 0.0);
     if !check_slew.is_finite() || check_slew < 0.0 {
-        return None;
+        return false;
     }
-    context.ideal_clock = path.tag.is_clock && g.ideal_clock.contains(&v);
-    if context.ideal_clock {
-        return Some(context);
+    if path.tag.is_clock && g.ideal_clock.contains(&v) {
+        context.driver = PinDriver::IdealClock;
+        return true;
     }
-    if !prepare_input_caps(t, scene, inst, cell, v, path, candidates, &mut context) {
-        return None;
+    if !prepare_input_caps(swap, scene, v, path, context) {
+        return false;
     }
-    // A primary input without a gate model is usable only for an unchanged load.
-    let (Some(prev), Some((dv, driver_path))) = (path.prev, search.prev_path(path)) else { return Some(context) };
-    if !matches!(g.edges[prev.edge].kind, EdgeKind::Wire) {
-        return Some(context);
-    }
-    let driver_name = g.vname(dv);
-    let driver_inst = driver_name.rsplit_once('/').map(|(i, _)| i);
-    if matches!(g.vertices[dv].conn, vyges_sta::netlist::Conn::Inst(..)) && driver_inst == Some(inst) {
-        return None;
+    let Some((dv, driver_path)) = search.prev_path(path).filter(|_| prev_is_wire(g, path)) else { return true };
+    let driver_path = *driver_path;
+    if vertex_inst(g, dv).as_deref() == Some(swap.inst) {
+        return prepare_own_clk_to_q(swap, scene, dv, &driver_path, context);
     }
     if driver_path.prev.is_none() {
-        return Some(context);
+        if g.is_port(dv) {
+            context.driver = PinDriver::TopLevelPort;
+            context.port_drive_resistance = port_drive_resistance(t, g, dv);
+        }
+        return true;
     }
-    let driver_path = *driver_path;
-    prepare_input_driver(t, scene, path, dv, &driver_path, &mut context).then_some(context)
+    prepare_input_driver(t, scene, path, dv, &driver_path, context)
 }
 
 /// `CheckTableModel::checkDelay(pvt, clock_slew, data_slew, related_out_cap)`: the check table at
@@ -426,96 +673,202 @@ fn check_margin(libs: &Libs, model: Option<&CheckModelRef>, related_out_cap: f32
     margin.is_finite().then_some(margin)
 }
 
+/// `prepareLaunchClock`: the clock input that launches an `OwnClkToQ` output, at the slew the
+/// clock-to-output arc was prepared with, on its own clock path.
+fn prepare_launch_clock(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, cv: usize, launch: &Path, clk_to_q: &PreparedPinTiming, launch_clock: &mut PreparedPinTiming) -> bool {
+    prepare_input(swap, scene, cv, launch, clk_to_q.driver_stage.input_slew, launch.tag.mm, launch_clock)
+}
+
+/// `prepareCheckInputs`: the data and clock inputs of the check at the slews it reads, the launch
+/// clock of a path the flip-flop launches into its own input, and the clock input again for the
+/// check-slew analysis when its min/max differs from the capture arrival's.
+#[allow(clippy::too_many_arguments)]
+fn prepare_check_inputs(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, d_v: usize, data: &Path, tgt_v: usize, clock: &Path, data_slew: f32, clock_slew: f32, context: &mut PreparedSetupHoldCheck) -> bool {
+    let search = &swap.t.ss[scene];
+    let clock_mm = clock.tag.mm;
+    let waveform_mm = 1 - context.mm;
+    if !prepare_input(swap, scene, d_v, data, data_slew, context.mm, &mut context.data) || !prepare_input(swap, scene, tgt_v, clock, clock_slew, clock_mm, &mut context.clock) {
+        return false;
+    }
+    if context.data.driver == PinDriver::OwnClkToQ {
+        // A path the flip-flop launches into its own input: the clock path at its clock input.
+        let Some((_, q)) = search.prev_path(data) else { return false };
+        let Some((cv, launch)) = search.prev_path(q) else { return false };
+        let launch = *launch;
+        let mut own = PreparedPinTiming::default();
+        let ok = prepare_launch_clock(swap, scene, cv, &launch, &context.data, &mut own);
+        context.own_launch_clock = Some(own);
+        if !ok {
+            return false;
+        }
+    }
+    if waveform_mm != clock_mm && context.clock.driver != PinDriver::IdealClock {
+        let mut input = PreparedPinTiming::default();
+        let ok = prepare_input(swap, scene, tgt_v, clock, clock_slew, waveform_mm, &mut input);
+        context.clock_check_slew_input = Some(input);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// `prepareSetupHoldCheck`: one setup or hold end at the instance — its check arc on the scene
 /// cell and on each candidate, its slack, derate and margin now, and its data and clock inputs.
-#[allow(clippy::too_many_arguments)]
-fn prepare_setup_hold_check(t: &Timer<'_, '_, '_>, scene: usize, inst: &str, cell: &str, d_v: usize, end: &CheckEnd, candidates: &[String]) -> Option<PreparedSetupHoldCheck> {
+/// None when the end cannot be prepared.
+fn prepare_setup_hold_check(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, d_v: usize, end: &CheckEnd) -> Option<PreparedSetupHoldCheck> {
+    let t = swap.t;
     let (g, search) = (&t.gs[scene], &t.ss[scene]);
     let data = search.paths[d_v][end.path];
     let clock = search.paths[end.tgt_vertex][end.tgt_path];
     let mm = data.tag.mm;
-    let scene_cell = t.libs.scene_cell(scene, cell)?;
+    let scene_cell = t.libs.scene_cell(scene, swap.cell)?;
     let EdgeKind::Gate { set } = g.edges[end.edge].kind else { return None };
-    let (cs, ca) = matching_arc(g.arc_set(end.edge, set), end.arc, scene_cell)?;
+    let ref_set = g.arc_set(end.edge, set);
+    let (cs, ca) = matching_arc(ref_set, end.arc, scene_cell)?;
     let check_set = &scene_cell.arc_sets[cs];
-    let setup = check_set.role == Role::Setup;
-    let baseline_slack = f64::from(end.slack(&data));
-    // `timingDerateInstance(clock pin, cell_check, data, the data transition, min_max)`.
-    let check_derate = g.timing_derate(end.edge, end.arc, false, mm);
-    let candidate_check_models = candidates
-        .iter()
-        .map(|c| {
-            let cand = t.libs.scene_cell(scene, c)?;
-            matching_arc(check_set, ca, cand).map(|(set, arc)| CheckModelRef { scene, cell: c.clone(), set, arc })
-        })
-        .collect();
-    // The check's clock slew: an ideal clock's, else the graph's, at `checkClkSlewMinMax` (the
-    // opposite min/max under OCV, as the graph times its checks).
-    let clock_rf = check_set.arcs[ca].from_rf;
-    let tgt_v = end.tgt_vertex;
-    let clock_slew = if g.ideal_clock.contains(&tgt_v) { g.ideal_clock_slew.get(&tgt_v).map_or(0.0, |s| s[clock_rf][1 - mm]) } else { g.slew[tgt_v][clock_rf][1 - mm] };
-    let data_slew = g.slew[d_v][data.tag.rf][mm];
-    let clock_mm = clock.tag.mm;
-    let waveform_mm = 1 - mm;
-    let data_input = prepare_input(t, scene, inst, cell, d_v, &data, data_slew, mm, candidates)?;
-    let clock_input = prepare_input(t, scene, inst, cell, tgt_v, &clock, clock_slew, clock_mm, candidates)?;
-    // The check-slew analysis reuses the clock's topology at the waveform's min/max; its delay
-    // delta never replaces the capture arrival's.
-    let clock_check_slew_input = if waveform_mm != clock_mm && !clock_input.ideal_clock { Some(prepare_input(t, scene, inst, cell, tgt_v, &clock, clock_slew, waveform_mm, candidates)?) } else { None };
-    // No set of this library model has a related output pin: the related output load is 0.
-    let related_out_cap = 0.0f32;
     let mut check = PreparedSetupHoldCheck {
         mm,
-        data: data_input,
-        clock: clock_input,
-        clock_check_slew_input,
-        candidate_check_models,
-        related_out_cap,
+        data: PreparedPinTiming::default(),
+        clock: PreparedPinTiming::default(),
+        own_launch_clock: None,
+        clock_check_slew_input: None,
+        candidate_check_models: candidate_models(t.libs, scene, check_set, ca, swap.candidates),
+        related_out_cap: 0.0,
         baseline_check_margin: 0.0,
-        check_derate,
-        baseline_slack,
-        setup,
-        data_pin: g.vname(d_v),
-        data_rf: data.tag.rf,
-        clock_pin: g.vname(tgt_v),
-        clock_rf: clock.tag.rf,
-        scene,
+        // `timingDerateInstance(clock pin, cell_check, data, the data transition, min_max)`.
+        check_derate: g.timing_derate(end.edge, end.arc, false, mm),
+        baseline_slack: f64::from(end.slack(&data)),
+        setup: check_set.role == Role::Setup,
+        ignore_clock_latency: false,
+        gain_check: false,
     };
-    if !(baseline_slack.is_finite() && check_derate.is_finite() && related_out_cap.is_finite()) {
+    // The check's clock slew: an ideal clock's, else the graph's, at `checkClkSlewMinMax` (the
+    // opposite min/max, as the graph times its checks).
+    let tgt_v = end.tgt_vertex;
+    let clock_slew = input_slew(g, tgt_v, check_set.arcs[ca].from_rf, 1 - mm);
+    let data_slew = g.slew[d_v][data.tag.rf][mm];
+    // `prepareRelatedOutputCap`: no arc set of this library model names a related output pin, so
+    // the related output load stays 0.
+    if !prepare_check_inputs(swap, scene, d_v, &data, tgt_v, &clock, data_slew, clock_slew, &mut check) {
+        return None;
+    }
+    if !(check.baseline_slack.is_finite() && check.check_derate.is_finite() && check.related_out_cap.is_finite()) {
         return None;
     }
     let own = CheckModelRef { scene, cell: scene_cell.name.clone(), set: cs, arc: ca };
-    check.baseline_check_margin = check_margin(t.libs, Some(&own), related_out_cap, data_slew, clock_slew)?;
+    check.baseline_check_margin = check_margin(t.libs, Some(&own), check.related_out_cap, data_slew, clock_slew)?;
     Some(check)
 }
 
-/// `SetupHoldCheckCollector::visit` over `VisitPathEnds::visitPathEnds(vertex)`: every scene's
-/// check ends at the data pin, scene by scene (the reference's path order at the vertex), each
-/// setup or hold end prepared; the first that cannot be is the failure and ends the visit.
-fn collect_setup_hold_checks(t: &Timer<'_, '_, '_>, inst: &str, cell: &str, pin: &str, candidates: &[String], checks: &mut Vec<PreparedSetupHoldCheck>) -> Result<(), &'static str> {
-    for (scene, (g, search)) in t.gs.iter().zip(t.ss).enumerate() {
-        let Some(d_v) = (0..g.vertices.len()).position(|x| g.vname(x) == pin && !g.vertices[x].is_driver) else { continue };
+/// `SetupHoldCheckCollector::visit` over `VisitPathEnds::visitPathEnds(vertex, max)`: every
+/// scene's setup check ends at the data pin, scene by scene. A check that cannot be prepared is
+/// skipped when its slack is at least [`UNSCORED_CHECK_SLACK_GUARD`]; otherwise it is the
+/// failure and ends the visit.
+fn collect_setup_hold_checks(swap: &FlipFlopSwap<'_, '_, '_, '_>, pin: &str, gain_check: bool, checks: &mut Vec<PreparedSetupHoldCheck>, failure: &mut &'static str, unmodelled: &mut Option<String>) {
+    for (scene, (g, search)) in swap.t.gs.iter().zip(swap.t.ss).enumerate() {
+        let Some(d_v) = vertex_of(g, pin, false) else { continue };
+        // A set_max_delay end at a register input (`PathEndPathDelay` with a check arc) is scored
+        // like the check itself in the reference; its end is not listed here.
+        if search.sdc.path_delays.iter().any(|pd| pd.min_max == MAX && !pd.false_path && pd.multicycle.is_none() && pd.group.is_none() && pd.to_pins.iter().any(|p| p == pin)) {
+            *unmodelled = Some(format!("a set_max_delay end at the register input {pin}"));
+            return;
+        }
         for end in search.check_ends(d_v) {
+            if !failure.is_empty() {
+                return;
+            }
+            if search.paths[d_v][end.path].tag.mm != MAX {
+                continue;
+            }
             let EdgeKind::Gate { set } = g.edges[end.edge].kind else { continue };
             if !matches!(g.arc_set(end.edge, set).role, Role::Setup | Role::Hold) {
                 continue;
             }
-            match prepare_setup_hold_check(t, scene, inst, cell, d_v, &end, candidates) {
-                Some(check) => checks.push(check),
-                None => return Err("sequential_missing_check_context"),
+            match prepare_setup_hold_check(swap, scene, d_v, &end) {
+                Some(mut check) if !(check.ignore_clock_latency && check.own_launch_clock.is_some()) => {
+                    check.gain_check = gain_check && check.setup;
+                    checks.push(check);
+                }
+                _ => {
+                    let slack = end.slack(&search.paths[d_v][end.path]);
+                    if slack.is_finite() && slack >= UNSCORED_CHECK_SLACK_GUARD {
+                        continue;
+                    }
+                    *failure = "sequential_missing_check_context";
+                    return;
+                }
             }
         }
     }
-    Ok(())
+}
+
+/// Where the reference's `std::set<LibertyCell*>` puts a cell: it iterates by ADDRESS, which is
+/// an allocator outcome, not a rule of the source, and is not reproducible from the inputs. Within
+/// one library the cells sit in file order. Across libraries it varies with the run: asap7 read
+/// RVT, LVT, SLVT iterates RVT, LVT, SLVT with the six INVBUF/SEQ libraries
+/// (repair_setup_capture_vt_parallel_eval's second repair_timing) but SLVT, LVT, RVT with all
+/// fifteen (repair_setup_parallel_eval_default_sequence, _effort). Taken here as the library read
+/// order, then the file order. Only the order the trace prints moves: the estimator keys every
+/// per-candidate value by the cell, so no estimate or decision reads the order.
+fn cell_read_position(libs: &Libs, name: &str) -> (usize, usize) {
+    libs.libs.iter().enumerate().find_map(|(k, l)| l.cells.contains_key(name).then(|| (k, l.cell_order.iter().position(|c| c == name).unwrap_or(usize::MAX)))).unwrap_or((usize::MAX, usize::MAX))
+}
+
+/// `candidateCells`: the current cell and its size and VT alternatives of the same kind — for a
+/// launch cell, a register output of the same name; else a flip-flop — in the reference's set
+/// order (`std::set<LibertyCell*>`: allocation order, taken as [`cell_read_position`]).
+pub fn candidate_cells(libs: &Libs, cell: &str, kind: FlipFlopKind, output: &str, swappable: &[String], vt_equiv: &[String]) -> Vec<String> {
+    let same_kind = |c: &str| {
+        let lc = libs.link_cell(c);
+        if kind != FlipFlopKind::LaunchCell {
+            is_flip_flop(lc)
+        } else {
+            is_register_output(lc, lc.and_then(|l| l.port(output)).map(|_| output))
+        }
+    };
+    let mut set: Vec<String> = vec![cell.to_string()];
+    for c in swappable.iter().chain(vt_equiv) {
+        if same_kind(c) && !set.contains(c) {
+            set.push(c.clone());
+        }
+    }
+    set.sort_by_key(|c| cell_read_position(libs, c));
+    set
+}
+
+/// `prepareChecks`: the setup checks of every constrained input of the cell — the ports a setup or
+/// hold arc lands on, in the cell's port order (the reference's set is pointer-ordered, its ports
+/// allocated in that order); those of `gain_pin` are the target's. Returns the constrained pins.
+fn prepare_checks(swap: &FlipFlopSwap<'_, '_, '_, '_>, gain_pin: Option<&str>, checks: &mut Vec<PreparedSetupHoldCheck>, failure: &mut &'static str, unmodelled: &mut Option<String>) -> Vec<String> {
+    let Some(link) = swap.t.libs.link_cell(swap.cell) else { return Vec::new() };
+    let data_ports: Vec<&str> = link.ports.iter().filter(|p| link.arc_sets.iter().any(|s| matches!(s.role, Role::Setup | Role::Hold) && s.to == p.name)).map(|p| p.name.as_str()).collect();
+    let mut pins = Vec::new();
+    for port in &data_ports {
+        let pin = format!("{}/{port}", swap.inst);
+        if !swap.t.gs.first().is_some_and(|g| vertex_of(g, &pin, false).is_some()) {
+            *failure = "sequential_missing_data_pin";
+            break;
+        }
+        collect_setup_hold_checks(swap, &pin, gain_pin == Some(pin.as_str()), checks, failure, unmodelled);
+        pins.push(pin);
+        if !failure.is_empty() || unmodelled.is_some() {
+            break;
+        }
+    }
+    if data_ports.is_empty() && failure.is_empty() {
+        *failure = "sequential_missing_check_context";
+    }
+    pins
 }
 
 /// `estimateInputTimingForCap`: the input's arrival delta and slew with a candidate's connected
-/// input cap — unchanged for an ideal clock or an equal cap; else the driver's table delay at the
-/// load changed by the difference (the measured wire contribution kept), its merged slew moving
-/// the input slew by the table's change.
-pub fn estimate_input_timing_for_cap(libs: &Libs, context: &PreparedInputTiming, candidate_connected_input_cap: f32) -> Option<(f64, f32)> {
+/// input cap — unchanged for an ideal clock or an equal cap; a top-level port moves the arrival by
+/// its drive resistance; a gate's table delay at the changed load (the measured wire contribution
+/// kept) moves both; any other driver cannot be scored.
+pub fn estimate_input_timing_for_cap(libs: &Libs, context: &PreparedPinTiming, candidate_connected_input_cap: f32) -> Option<(f64, f32)> {
     let slew = context.slew;
-    if context.ideal_clock {
+    if context.driver == PinDriver::IdealClock {
         return Some((0.0, slew));
     }
     if !candidate_connected_input_cap.is_finite() {
@@ -525,101 +878,488 @@ pub fn estimate_input_timing_for_cap(libs: &Libs, context: &PreparedInputTiming,
     if delta_cap == 0.0 {
         return Some((0.0, slew));
     }
-    let driver = context.driver.as_ref()?;
+    match context.driver {
+        PinDriver::TopLevelPort => return Some((f64::from(context.port_drive_resistance * delta_cap), slew)),
+        PinDriver::Gate => {}
+        PinDriver::Unmodeled | PinDriver::IdealClock | PinDriver::OwnClkToQ => return None,
+    }
+    let driver = &context.driver_stage;
     let load_cap = driver.load_cap + delta_cap;
     if !load_cap.is_finite() || load_cap < 0.0 {
         return None;
     }
+    let mm = context.mm.unwrap_or(MAX);
     let (delay, mut model_slew) = table_delay(libs, context.driver_gate_models.first().and_then(Option::as_ref), driver.input_slew, load_cap)?;
     for (k, arc) in driver.output_slew_merge_arcs.iter().enumerate() {
         let (_, merge_slew) = table_delay(libs, context.driver_gate_models.get(k + 1).and_then(Option::as_ref), arc.input_slew, load_cap)?;
-        if min_max_compare(context.mm, merge_slew, model_slew) {
+        if min_max_compare(mm, merge_slew, model_slew) {
             model_slew = merge_slew;
         }
     }
+    driver_table_delta(context, delay, model_slew)
+}
+
+/// `driverTableDelta`: the arrival and slew change at the pin when its driver's table gives
+/// `delay` and `model_slew` — only the driver table's change moves.
+fn driver_table_delta(context: &PreparedPinTiming, delay: f32, model_slew: f32) -> Option<(f64, f32)> {
+    let driver = &context.driver_stage;
     let arrival_delta = (f64::from(delay) - f64::from(driver.current_model_delay)) * f64::from(context.delay_derate);
     let slew = (context.slew + model_slew - driver.current_model_slew).max(0.0);
     (arrival_delta.is_finite() && slew.is_finite()).then_some((arrival_delta, slew))
 }
 
-impl SequentialTimingEstimator {
-    /// `SequentialTimingEstimator::prepare`: none for a target that is not a flip-flop; else the
-    /// estimator, its failure reason set when the target has no clock-to-Q arc to its output, a
-    /// constrained input has no pin, a check cannot be prepared, or the cell constrains no input.
-    /// The candidates are the cell itself and its swappable and VT-equivalent flip-flops.
-    pub fn prepare(t: &Timer<'_, '_, '_>, inst: &str, cell: &str, output_port: &str, swappable: &[String], vt_equiv: &[String]) -> Option<SequentialTimingEstimator> {
-        let link = t.libs.link_cell(cell);
-        if !is_flip_flop(link) {
-            return None;
-        }
-        let link = link.expect("a flip-flop has a cell");
-        let mut out = SequentialTimingEstimator { candidates: Vec::new(), checks: Vec::new(), prepare_failure_reason: "", data_ports: Vec::new() };
-        let has_clock_to_q = link.arc_sets.iter().any(|s| s.to == output_port && s.role == Role::RegClkToQ);
-        // No POCV here: the timer is scalar.
-        if !has_clock_to_q {
-            out.prepare_failure_reason = "sequential_unsupported_target_context";
-            return Some(out);
-        }
-        let mut candidates: BTreeSet<String> = BTreeSet::from([cell.to_string()]);
-        candidates.extend(swappable.iter().chain(vt_equiv).filter(|c| is_flip_flop(t.libs.link_cell(c))).cloned());
-        out.candidates = candidates.into_iter().collect();
-        // Liberty roles identify the constrained inputs, scan data included. The reference's set
-        // is pointer-ordered; this one keeps the cell's port order.
-        for port in &link.ports {
-            if link.arc_sets.iter().any(|s| matches!(s.role, Role::Setup | Role::Hold) && s.to == port.name) {
-                out.data_ports.push(port.name.clone());
-            }
-        }
-        for port in out.data_ports.clone() {
-            let pin = format!("{inst}/{port}");
-            if !t.gs.first().is_some_and(|g| (0..g.vertices.len()).any(|x| g.vname(x) == pin && !g.vertices[x].is_driver)) {
-                out.prepare_failure_reason = "sequential_missing_data_pin";
-                break;
-            }
-            if let Err(reason) = collect_setup_hold_checks(t, inst, cell, &pin, &out.candidates, &mut out.checks) {
-                out.prepare_failure_reason = reason;
-                break;
-            }
-        }
-        if out.data_ports.is_empty() && out.prepare_failure_reason.is_empty() {
-            out.prepare_failure_reason = "sequential_missing_check_context";
-        }
-        Some(out)
+/// `estimateOwnClkToQ`: an `OwnClkToQ` pin when candidate `index` launches it — its clock-to-output
+/// delay at the changed load and the moved clock slew, after the moved clock arrival.
+fn estimate_own_clk_to_q(libs: &Libs, context: &PreparedPinTiming, index: usize, clock_delta: f64, clock_slew_delta: f32) -> Option<(f64, f32)> {
+    let driver = &context.driver_stage;
+    let load_cap = driver.load_cap + context.candidate_connected_input_caps[index] - context.current_connected_input_cap;
+    if !load_cap.is_finite() || load_cap < 0.0 {
+        return None;
+    }
+    let (delay, model_slew) = table_delay(libs, context.candidate_clk_to_q_models.get(index).and_then(Option::as_ref), (driver.input_slew + clock_slew_delta).max(0.0), load_cap)?;
+    let (arrival_delta, slew) = driver_table_delta(context, delay, model_slew)?;
+    let arrival_delta = arrival_delta + clock_delta;
+    arrival_delta.is_finite().then_some((arrival_delta, slew))
+}
+
+/// `estimateOwnLaunch`: the launch clock's change first, then the clock-to-output arc replayed at
+/// that clock.
+fn estimate_own_launch(libs: &Libs, launch_clock: &PreparedPinTiming, clk_to_q: &PreparedPinTiming, index: usize) -> Option<(f64, f32)> {
+    let (clock_delta, clock_slew) = estimate_input_timing_for_cap(libs, launch_clock, launch_clock.candidate_connected_input_caps[index])?;
+    estimate_own_clk_to_q(libs, clk_to_q, index, clock_delta, clock_slew - launch_clock.slew)
+}
+
+/// `checkSlackDelta`: the slack change of a check when candidate `index` replaces the cell
+/// (setup = clock − data − margin, hold = data − clock − margin; an end that ignores clock
+/// latency takes no clock arrival change); none when unscorable.
+fn check_slack_delta(libs: &Libs, check: &PreparedSetupHoldCheck, index: usize) -> Option<f64> {
+    let (mut clock_delta, mut clock_slew) = estimate_input_timing_for_cap(libs, &check.clock, check.clock.candidate_connected_input_caps[index])?;
+    let (data_delta, data_slew) = match &check.own_launch_clock {
+        Some(own) => estimate_own_launch(libs, own, &check.data, index)?,
+        None => estimate_input_timing_for_cap(libs, &check.data, check.data.candidate_connected_input_caps[index])?,
+    };
+    if let Some(input) = &check.clock_check_slew_input {
+        clock_slew = estimate_input_timing_for_cap(libs, input, input.candidate_connected_input_caps[index])?.1;
+    }
+    let candidate_check_margin = check_margin(libs, check.candidate_check_models[index].as_ref(), check.related_out_cap, data_slew, clock_slew)?;
+    let margin_delta = (f64::from(candidate_check_margin) - f64::from(check.baseline_check_margin)) * f64::from(check.check_derate);
+    if check.ignore_clock_latency {
+        clock_delta = 0.0;
+    }
+    Some((if check.setup { clock_delta - data_delta } else { data_delta - clock_delta }) - margin_delta)
+}
+
+/// `WorstSlack`: the worst of a set of slacks before and after a swap.
+#[derive(Debug, Clone, Copy)]
+struct WorstSlack {
+    before: f64,
+    after: f64,
+}
+
+impl WorstSlack {
+    fn new() -> Self {
+        WorstSlack { before: f64::INFINITY, after: f64::INFINITY }
     }
 
-    /// `SequentialTimingEstimator::estimate`: a candidate swap's effect on each check — the data
-    /// and clock arrival deltas and slews at its input caps, its check margin at those slews —
-    /// as a slack change; the largest weighted and unweighted losses, and illegal when a check
-    /// would fall below the lesser of zero and its slack now (setup = clock − data − margin, hold
-    /// = data − clock − margin).
-    pub fn estimate(&self, libs: &Libs, candidate_cell: &str) -> SequentialResult {
-        if !self.prepare_failure_reason.is_empty() {
-            return SequentialResult::reject(self.prepare_failure_reason);
+    fn add(&mut self, before: f64, after: f64) {
+        self.before = self.before.min(before);
+        self.after = self.after.min(after);
+    }
+}
+
+/// `NegativeSlackGain`: the change of the summed slack below the margin of a set of points.
+#[derive(Debug, Clone, Copy)]
+struct NegativeSlackGain {
+    margin: f64,
+    gain: f64,
+}
+
+impl NegativeSlackGain {
+    fn add(&mut self, before: f64, after: f64) {
+        self.gain += (after - self.margin).min(0.0) - (before - self.margin).min(0.0);
+    }
+}
+
+/// `launchVertices`: a direct output-to-own-input path is scored at the input already, so with
+/// one only the output's other loads are observed; otherwise the driver covers its whole fanout.
+fn launch_vertices(g: &Graph<'_>, driver: usize, data_pins: &[String]) -> Vec<usize> {
+    let mut feeds_bank = false;
+    let mut external = Vec::new();
+    // `VertexOutEdgeIterator`: newest edge first.
+    for &e in g.out_edges[driver].iter().rev() {
+        if matches!(g.edges[e].kind, EdgeKind::Wire) {
+            let load = g.edges[e].to;
+            if data_pins.iter().any(|p| g.vname_is(load, p)) {
+                feeds_bank = true;
+            } else {
+                external.push(load);
+            }
         }
-        let Some(index) = self.candidates.iter().position(|c| c == candidate_cell) else { return SequentialResult::reject("sequential_missing_candidate_cell") };
-        let mut result = SequentialResult { legal: true, weighted_side_slack_loss: 0.0, max_side_slack_loss: 0.0, reason: "sequential_estimate_legal" };
-        for check in &self.checks {
-            let Some((data_delta, data_slew)) = estimate_input_timing_for_cap(libs, &check.data, check.data.candidate_connected_input_caps[index]) else { return SequentialResult::reject("sequential_missing_candidate_model") };
-            let Some((clock_delta, mut clock_slew)) = estimate_input_timing_for_cap(libs, &check.clock, check.clock.candidate_connected_input_caps[index]) else { return SequentialResult::reject("sequential_missing_candidate_model") };
-            if let Some(input) = &check.clock_check_slew_input {
-                let Some((_, slew)) = estimate_input_timing_for_cap(libs, input, input.candidate_connected_input_caps[index]) else { return SequentialResult::reject("sequential_missing_candidate_model") };
-                clock_slew = slew;
+    }
+    if feeds_bank {
+        external
+    } else {
+        vec![driver]
+    }
+}
+
+/// `timedOutputPins`: the instance's pins (in its master's pin order) that drive and have a
+/// driver vertex.
+fn timed_output_pins(t: &Timer<'_, '_, '_>, inst: &str, cell: &str) -> Vec<String> {
+    let Some(g) = t.gs.first() else { return Vec::new() };
+    let ports: Vec<String> = match t.master_pins.get(cell) {
+        Some(ps) => ps.clone(),
+        None => t.libs.link_cell(cell).map(|c| c.ports.iter().map(|p| p.name.clone()).collect()).unwrap_or_default(),
+    };
+    ports.iter().map(|p| format!("{inst}/{p}")).filter(|pin| vertex_of(g, pin, true).is_some()).collect()
+}
+
+/// `prepareLaunches`: each timed max path from the outputs with a required time, with its own
+/// launch clock, edge and scene; a path segmented at the output has no clock-to-output model.
+fn prepare_launches(swap: &FlipFlopSwap<'_, '_, '_, '_>, data_pins: &[String], output_pins: &[String], launches: &mut Vec<PreparedLaunch>) -> bool {
+    for pin in output_pins {
+        for (scene, (g, search)) in swap.t.gs.iter().zip(swap.t.ss).enumerate() {
+            let Some(driver) = vertex_of(g, pin, true) else { continue };
+            for vertex in launch_vertices(g, driver, data_pins) {
+                for path in &search.paths[vertex] {
+                    if path.tag.mm != MAX || crate::delay_estimator::delay_inf(path.required) {
+                        continue;
+                    }
+                    let mut launch = PreparedLaunch { baseline_slack: f64::from(path.required - path.arrival), output_pin: pin.clone(), launch_clock: PreparedPinTiming::default(), clk_to_q: PreparedPinTiming::default() };
+                    let output = if driver == vertex { Some((vertex, path)) } else { search.prev_path(path) };
+                    let Some((ov, output)) = output else { continue };
+                    if ov != driver {
+                        continue;
+                    }
+                    let output = *output;
+                    let Some((cv, clock)) = search.prev_path(&output) else {
+                        launches.push(launch);
+                        continue;
+                    };
+                    let clock = *clock;
+                    launch.clk_to_q.mm = Some(output.tag.mm);
+                    launch.clk_to_q.candidate_connected_input_caps.resize(swap.candidates.len(), 0.0);
+                    let mut clk_to_q = std::mem::take(&mut launch.clk_to_q);
+                    let ok = prepare_own_clk_to_q(swap, scene, driver, &output, &mut clk_to_q) && prepare_input_caps(swap, scene, driver, &output, &mut clk_to_q) && prepare_launch_clock(swap, scene, cv, &clock, &clk_to_q, &mut launch.launch_clock);
+                    launch.clk_to_q = clk_to_q;
+                    if !ok {
+                        return false;
+                    }
+                    launches.push(launch);
+                }
             }
-            let Some(candidate_check_margin) = check_margin(libs, check.candidate_check_models[index].as_ref(), check.related_out_cap, data_slew, clock_slew) else { return SequentialResult::reject("sequential_missing_candidate_model") };
-            let margin_delta = (f64::from(candidate_check_margin) - f64::from(check.baseline_check_margin)) * f64::from(check.check_derate);
-            let slack_delta = (if check.setup { clock_delta - data_delta } else { data_delta - clock_delta }) - margin_delta;
-            let after = check.baseline_slack + slack_delta;
-            let loss = (-slack_delta).max(0.0);
-            let weight = (1.0 - check.baseline_slack.min(after) / SIDE_SLACK_WEIGHT_CUTOFF).clamp(0.0, 1.0);
-            result.weighted_side_slack_loss = result.weighted_side_slack_loss.max((weight * loss) as f32);
-            result.max_side_slack_loss = result.max_side_slack_loss.max(loss as f32);
-            if after < 0.0f64.min(check.baseline_slack) - SIDE_SLACK_VIOLATION_TOLERANCE {
-                result.legal = false;
-                result.reason = if check.setup { "sequential_setup_violation" } else { "sequential_hold_violation" };
+        }
+    }
+    true
+}
+
+/// `launchArrivalDelta`: the arrival change of a launch for candidate `index`; zero for a path
+/// segmented at the output.
+fn launch_arrival_delta(libs: &Libs, launch: &PreparedLaunch, index: usize) -> Option<f64> {
+    if launch.clk_to_q.driver != PinDriver::OwnClkToQ {
+        return Some(0.0);
+    }
+    estimate_own_launch(libs, &launch.launch_clock, &launch.clk_to_q, index).map(|(d, _)| d)
+}
+
+/// `checkInputNetLoads`: none of the other loads of the input nets may fall below the side slack
+/// floor for the swap's gain. False when the candidate has no cell in the scene.
+fn check_input_net_loads(libs: &Libs, input_nets: &InputNetLoads, rules: &SideSlackRules, index: usize, result: &mut SequentialResult) -> bool {
+    if input_nets.side_nets.is_empty() {
+        return true;
+    }
+    let Some(cell) = input_nets.candidate_scene_cells[index].as_deref().and_then(|c| libs.scene_cell(input_nets.scene, c)) else { return false };
+    let side = fanin_side_loss(&input_nets.side_nets, cell, 0.0, 0.0, true);
+    if side.worst_slack_after < rules.side_slack_floor_for(result.gain) {
+        result.legal = false;
+        result.reason = crate::delay_estimator::FailReason::SideSlackFloorViolation.name();
+    }
+    true
+}
+
+/// `OutputLimitSlacks`: the max-capacitance slack, and the max-slew slack of each edge, of an
+/// output at its loads; infinite for a limit that does not bind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OutputLimitSlacks {
+    cap: f32,
+    slew: [f32; 2],
+}
+
+impl OutputLimitSlacks {
+    /// `worsens`: a limit the candidate makes fail, or fail by more than the current cell does.
+    fn worsens(&self, current: &OutputLimitSlacks) -> bool {
+        let worse = |candidate: f32, current: f32| candidate < 0.0 && candidate < current;
+        worse(self.cap, current.cap) || worse(self.slew[0], current.slew[0]) || worse(self.slew[1], current.slew[1])
+    }
+}
+
+/// `Resizer::outputMaxCap(port, scene)`: the tighter of the design's limit and the scene port's
+/// own; 0 without either. (No cell-level limit or library default is modelled.)
+fn output_max_cap(t: &Timer<'_, '_, '_>, scene: usize, cell: &str, port: &str) -> f32 {
+    let own = t.libs.scene_cell(scene, cell).and_then(|c| c.port(port)).and_then(|p| p.max_capacitance);
+    crate::timing::tighter_max(t.limits.design_max_capacitance, own).unwrap_or(0.0)
+}
+
+/// `edgeSlewLimits`: the port's (or the design's) max-slew limit for each edge; no clock-scoped
+/// limits are modelled. INF without one.
+fn edge_slew_limits(t: &Timer<'_, '_, '_>, scene: usize, cell: &str, port: &str) -> [f32; 2] {
+    let Some(lib) = t.libs.scene_library(scene, cell) else { return [crate::timing::INF; 2] };
+    let Some(p) = lib.cells.get(cell).and_then(|c| c.port(port)).or_else(|| t.libs.scene_cell(scene, cell).and_then(|c| c.port(port))) else { return [crate::timing::INF; 2] };
+    let (limit, exists) = crate::timing::find_slew_limit(lib, p.direction, p.max_transition, t.limits);
+    [if exists { limit } else { crate::timing::INF }; 2]
+}
+
+/// `worstEdgeSlews`: the worst slew of each output edge of `port` (of `cell`) over the arcs into
+/// it, each arc at the load of its output edge and the slew at the instance's pin of its own
+/// related port; -INF for an edge no arc drives. Checks and preset/clear arcs are not timed.
+fn worst_edge_slews(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, cell: &str, port: &str, loads: [f32; 2]) -> [f32; 2] {
+    let (t, g) = (swap.t, &swap.t.gs[scene]);
+    let mut slews = [f32::NEG_INFINITY; 2];
+    let Some(c) = t.libs.scene_cell(scene, cell) else { return slews };
+    for (si, set) in c.arc_sets.iter().enumerate() {
+        if set.to != port || set.role.is_timing_check() || set.role == Role::RegSetClr {
+            continue;
+        }
+        let Some(from_v) = vertex_of(g, &format!("{}/{}", swap.inst, set.from), false) else { continue };
+        for (ai, arc) in set.arcs.iter().enumerate() {
+            let in_slew = input_slew(g, from_v, arc.from_rf, MAX);
+            if let Some((_, slew)) = gate_delay_and_slew(c, si, ai, in_slew, loads[arc.to_rf]) {
+                slews[arc.to_rf] = slews[arc.to_rf].max(slew);
             }
+        }
+    }
+    slews
+}
+
+/// `outputLimitSlacks`: the max capacitance against the larger edge load, and each edge's max
+/// slew against the worst slew over the arcs into the port.
+fn output_limit_slacks(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, cell: &str, port: &str, loads: [f32; 2]) -> OutputLimitSlacks {
+    let mut slacks = OutputLimitSlacks { cap: f32::INFINITY, slew: [f32::INFINITY; 2] };
+    let cap_limit = output_max_cap(swap.t, scene, cell, port);
+    if cap_limit > 0.0 {
+        slacks.cap = cap_limit - loads[0].max(loads[1]);
+    }
+    let limits = edge_slew_limits(swap.t, scene, cell, port);
+    if limits.iter().all(|&l| l >= crate::timing::INF) {
+        return slacks;
+    }
+    let slews = worst_edge_slews(swap, scene, cell, port, loads);
+    for rf in 0..2 {
+        if limits[rf] < crate::timing::INF && slews[rf].is_finite() {
+            slacks.slew[rf] = limits[rf] - slews[rf];
+        }
+    }
+    slacks
+}
+
+/// `ownLoadDelta`: the pin capacitance a candidate adds to an output's net for each edge, through
+/// the instance's pins on that net (the output itself and any input it loads); a missing
+/// capacitance counts as zero.
+fn own_load_delta(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, dv: usize, candidate: &str) -> [f32; 2] {
+    let (t, g) = (swap.t, &swap.t.gs[scene]);
+    let mut delta = [0.0f32; 2];
+    for (pin, _, _) in net_pins(g, dv) {
+        let Some((pin_inst, port)) = pin.rsplit_once('/') else { continue };
+        if pin_inst != swap.inst || t.libs.link_cell(swap.cell).and_then(|c| c.port(port)).is_none() {
+            continue;
+        }
+        for (rf, d) in delta.iter_mut().enumerate() {
+            let before = pin_capacitance(t.libs, swap.cell, port, scene, rf, MAX);
+            let after = pin_capacitance(t.libs, candidate, port, scene, rf, MAX);
+            *d += (if after.is_finite() { after } else { 0.0 }) - (if before.is_finite() { before } else { 0.0 });
+        }
+    }
+    delta
+}
+
+/// `keepsOutputLimits`: for each candidate, whether it keeps the max-capacitance and max-slew
+/// limits of the connected outputs in every scene — it may not make a limit fail, or fail by more
+/// than the current cell does; a candidate without the output does not keep them.
+fn keeps_output_limits(swap: &FlipFlopSwap<'_, '_, '_, '_>, output_pins: &[String]) -> Vec<bool> {
+    let t = swap.t;
+    let mut keeps = vec![true; swap.candidates.len()];
+    for (scene, g) in t.gs.iter().enumerate() {
+        for pin in output_pins {
+            let Some(dv) = vertex_of(g, pin, true) else { continue };
+            let loads = [0, 1].map(|rf| g.load_cap_rf(dv, (t.parasitics)(scene), rf, MAX));
+            let port = pin.rsplit_once('/').map_or("", |(_, p)| p);
+            if t.libs.scene_cell(scene, swap.cell).and_then(|c| c.port(port)).is_none() || g.vertex_net[dv].is_none() {
+                continue;
+            }
+            let current = output_limit_slacks(swap, scene, swap.cell, port, loads);
+            for (i, candidate) in swap.candidates.iter().enumerate() {
+                if !keeps[i] {
+                    continue;
+                }
+                if t.libs.link_cell(candidate).and_then(|c| c.port(port)).is_none() || t.libs.scene_cell(scene, candidate).and_then(|c| c.port(port)).is_none() {
+                    keeps[i] = false;
+                    continue;
+                }
+                let delta = own_load_delta(swap, scene, dv, candidate);
+                let candidate_loads = [loads[0] + delta[0], loads[1] + delta[1]];
+                if output_limit_slacks(swap, scene, candidate, port, candidate_loads).worsens(&current) {
+                    keeps[i] = false;
+                }
+            }
+        }
+    }
+    keeps
+}
+
+/// `kindFor`: a capture-cell target's single-bit flip-flop; otherwise a register output (a bank
+/// needs no clock-to-output arc at the naming output) — a bank, else a launch cell. None when the
+/// cell is not a register the estimator can score.
+pub fn kind_for(cell: Option<&Cell>, capture_cell: bool, output: Option<&str>) -> Result<FlipFlopKind, RegisterOutputReject> {
+    let bank = is_register_bank(cell);
+    if capture_cell && !bank {
+        return if is_flip_flop(cell) { Ok(FlipFlopKind::CaptureCell) } else { Err(register_output_reject_reason(cell, output)) };
+    }
+    let reject = register_output_reject_reason(cell, output);
+    if reject != RegisterOutputReject::None && !(bank && reject == RegisterOutputReject::NoClkToQ) {
+        return Err(reject);
+    }
+    Ok(if bank { FlipFlopKind::Bank } else { FlipFlopKind::LaunchCell })
+}
+
+impl SequentialTimingEstimator {
+    /// `PreparedFlipFlopTiming::prepareSwap`: the setup checks (a capture-cell target needs one at
+    /// its endpoint), then the paths the outputs launch, the side pins and each candidate's output
+    /// limits, and, with fanin side loads, the other loads of the input nets.
+    fn prepare_swap(&mut self, swap: &FlipFlopSwap<'_, '_, '_, '_>, gain_pin: Option<&str>, scene: Option<usize>, fanin_side_loads: Option<&FaninSideLoadOptions<'_>>, unmodelled: &mut Option<String>) {
+        let constrained_pins = prepare_checks(swap, gain_pin, &mut self.checks, &mut self.prepare_failure, unmodelled);
+        if unmodelled.is_some() {
+            return;
+        }
+        if gain_pin.is_some() && self.prepare_failure.is_empty() && !self.checks.iter().any(|c| c.gain_check) {
+            self.prepare_failure = "sequential_missing_endpoint_check";
+        }
+        if !self.prepare_failure.is_empty() {
+            return;
+        }
+        let output_pins = timed_output_pins(swap.t, swap.inst, swap.cell);
+        self.prepared_pins = Some((constrained_pins.clone(), output_pins.clone(), gain_pin.map(str::to_string)));
+        if !prepare_launches(swap, &constrained_pins, &output_pins, &mut self.launches) {
+            self.prepare_failure = "sequential_missing_output_context";
+        }
+        self.side_pins.extend(constrained_pins.iter().filter(|p| Some(p.as_str()) != gain_pin).cloned());
+        let target = self.target_pin.clone();
+        self.side_pins.extend(output_pins.iter().filter(|p| Some(*p) != target.as_ref()).cloned());
+        self.keeps_output_limits = keeps_output_limits(swap, &output_pins);
+        if let (true, Some(options), Some(scene)) = (self.prepare_failure.is_empty(), fanin_side_loads, scene) {
+            self.input_nets = prepare_input_net_loads(swap, scene, options);
+            for net in &self.input_nets.side_nets {
+                self.side_pins.extend(net.loads.iter().filter(|l| !l.on_target).map(|l| l.pin.clone()));
+            }
+        }
+    }
+
+    /// `SequentialTimingEstimator::prepare`: none (with the reject) for a target the estimator
+    /// cannot score; else the estimator — failed for a cell that sources a clock, a capture-cell
+    /// target without a scene, or a prepare stage that failed. `Err` names what this port does
+    /// not model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(t: &Timer<'_, '_, '_>, target: &TargetView<'_>, rules: SideSlackRules, fanin_side_loads: Option<&FaninSideLoadOptions<'_>>, clock_source: bool, swappable: &[String], vt_equiv: &[String]) -> Result<Result<SequentialTimingEstimator, RegisterOutputReject>, String> {
+        let cell = t.libs.link_cell(target.cell);
+        let output = target.pin.rsplit_once('/').map(|(_, p)| p);
+        let kind = match kind_for(cell, target.capture_cell, output) {
+            Ok(kind) => kind,
+            Err(reject) => return Ok(Err(reject)),
+        };
+        let mut out = SequentialTimingEstimator { kind, candidates: Vec::new(), checks: Vec::new(), prepare_failure: "", rules, launches: Vec::new(), target_pin: (!target.capture_cell).then(|| target.pin.to_string()), input_nets: InputNetLoads::default(), keeps_output_limits: Vec::new(), side_pins: Vec::new(), prepared_pins: None };
+        let mut unmodelled = None;
+        if clock_source {
+            out.prepare_failure = "sequential_clock_source";
+        } else if kind == FlipFlopKind::CaptureCell && target.scene.is_none() {
+            out.prepare_failure = "sequential_unsupported_target_context";
+        } else {
+            out.candidates = candidate_cells(t.libs, target.cell, kind, output.unwrap_or(""), swappable, vt_equiv);
+            let candidates = out.candidates.clone();
+            let swap = FlipFlopSwap { t, inst: target.inst, cell: target.cell, candidates: &candidates };
+            out.prepare_swap(&swap, target.capture_cell.then_some(target.endpoint_pin), target.scene, fanin_side_loads, &mut unmodelled);
+        }
+        match unmodelled {
+            Some(what) => Err(what),
+            None => Ok(Ok(out)),
+        }
+    }
+
+    /// `candidateIndex`: a failed prepare leaves every candidate unscorable.
+    fn candidate_index(&self, candidate_cell: &str) -> Result<usize, &'static str> {
+        if !self.prepare_failure.is_empty() {
+            return Err(self.prepare_failure);
+        }
+        self.candidates.iter().position(|c| c == candidate_cell).ok_or("sequential_missing_candidate_cell")
+    }
+
+    /// `SequentialTimingEstimator::estimate`, with each point's delta reported to `point` (`true`
+    /// for a check, `false` for a launch; none when unscorable) for the printer.
+    pub fn estimate_traced(&self, libs: &Libs, candidate_cell: &str, point: &mut dyn FnMut(bool, usize, Option<f64>)) -> SequentialResult {
+        let index = match self.candidate_index(candidate_cell) {
+            Ok(i) => i,
+            Err(reason) => return SequentialResult::reject(reason),
+        };
+        if !self.keeps_output_limits[index] {
+            return SequentialResult::reject("sequential_output_limit");
+        }
+        let missing = SequentialResult::reject("sequential_missing_candidate_model");
+        let mut worst = WorstSlack::new();
+        let mut target = WorstSlack::new();
+        let mut negative = NegativeSlackGain { margin: f64::from(self.rules.slack_margin), gain: 0.0 };
+        for (k, check) in self.checks.iter().enumerate() {
+            let delta = check_slack_delta(libs, check, index);
+            point(true, k, delta);
+            let Some(delta) = delta else { return missing };
+            let after = check.baseline_slack + delta;
+            worst.add(check.baseline_slack, after);
+            negative.add(check.baseline_slack, after);
+            if check.gain_check {
+                target.add(check.baseline_slack, after);
+            }
+        }
+        for (k, launch) in self.launches.iter().enumerate() {
+            let delta = launch_arrival_delta(libs, launch, index);
+            point(false, k, delta);
+            let Some(arrival_delta) = delta else { return missing };
+            let after = launch.baseline_slack - arrival_delta;
+            worst.add(launch.baseline_slack, after);
+            negative.add(launch.baseline_slack, after);
+            if self.target_pin.as_deref() == Some(launch.output_pin.as_str()) {
+                target.add(launch.baseline_slack, after);
+            }
+        }
+        if !target.before.is_finite() || !target.after.is_finite() {
+            return SequentialResult::reject("sequential_missing_endpoint_check");
+        }
+        let worst_gain = worst.after - worst.before;
+        let target_gain = target.after - target.before;
+        let keeps_worst = worst_gain >= -WORST_SLACK_TOLERANCE;
+        let mut result = SequentialResult {
+            legal: true,
+            gain: (if keeps_worst { worst_gain.max(target_gain.min(negative.gain)) } else { worst_gain }) as f32,
+            worst_gain: worst_gain as f32,
+            target_gain: target_gain as f32,
+            reason: "sequential_estimate_legal",
+        };
+        if !check_input_net_loads(libs, &self.input_nets, &self.rules, index, &mut result) {
+            return missing;
         }
         result
     }
+
+    /// `SequentialTimingEstimator::estimate`.
+    pub fn estimate(&self, libs: &Libs, candidate_cell: &str) -> SequentialResult {
+        self.estimate_traced(libs, candidate_cell, &mut |_, _, _| {})
+    }
+}
+
+/// `prepareInputNetLoads`: the other loads of the swapped cell's input nets that the options
+/// select (`collectFaninSideNets`), priced by the candidates' cells in the scene.
+fn prepare_input_net_loads(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, options: &FaninSideLoadOptions<'_>) -> InputNetLoads {
+    let t = swap.t;
+    let g = &t.gs[scene];
+    let slack = |v: usize, rf: Option<usize>| (t.slack)(scene, v, rf);
+    let reader = Reader { libs: t.libs, g, parasitics: (t.parasitics)(scene), scene, equiv: t.equiv, dont_use: t.dont_use, slack: &slack, clock_pins: &t.clock_pins[scene], pin_id: t.pin_id, master_pins: t.master_pins, mm: MAX };
+    InputNetLoads { side_nets: reader.collect_fanin_side_nets(swap.inst, options), scene, candidate_scene_cells: swap.candidates.iter().map(|c| t.libs.scene_cell(scene, c).map(|s| s.name.clone())).collect() }
 }
 
 #[cfg(test)]
@@ -734,69 +1474,176 @@ mod tests {
         assert!(!at("MACRO", "D"), "no register function");
     }
 
-    fn input(slew: f32) -> PreparedInputTiming {
-        PreparedInputTiming::new(MAX, slew, 2)
+
+    fn libs_of(lib: vyges_sta::liberty::Library) -> Libs {
+        Libs { libs: vec![lib], scenes: vec!["default".into()], ..Default::default() }
     }
 
-    /// Rules (`estimateInputTimingForCap`): an ideal clock input, or a candidate whose connected
-    /// cap equals the current one, keeps the input's slew and moves no arrival — no driver model
-    /// is read; a different cap with no driver stage cannot be scored; a cap that is not finite
-    /// cannot be scored even for an equal-looking change.
+    /// Rule (`candidateCells`): the current cell and its swappable and VT-equivalent cells of the
+    /// same kind, in the reference's `std::set<LibertyCell*>` order — allocation order, which is
+    /// the library's file order, not name order. A capture-cell or bank candidate must be a
+    /// flip-flop; a launch-cell candidate needs a register output of the target's name.
     #[test]
-    fn an_unchanged_load_moves_nothing_and_a_changed_one_needs_a_driver() {
-        let libs = Libs { libs: Vec::new(), scenes: vec!["default".into()], scene_libs: Vec::new(), link_scene: None, ..Default::default() };
-        let mut ideal = input(3e-12);
-        ideal.ideal_clock = true;
-        assert_eq!(estimate_input_timing_for_cap(&libs, &ideal, f32::NAN), Some((0.0, 3e-12)));
-        let mut data = input(4e-12);
-        data.current_connected_input_cap = 1e-15;
-        assert_eq!(estimate_input_timing_for_cap(&libs, &data, 1e-15), Some((0.0, 4e-12)));
-        assert_eq!(estimate_input_timing_for_cap(&libs, &data, 2e-15), None);
-        assert_eq!(estimate_input_timing_for_cap(&libs, &data, f32::NAN), None);
+    fn candidates_follow_the_file_order_of_their_library() {
+        let libs = libs_of(register_library());
+        let none: [String; 0] = [];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(candidate_cells(&libs, "FFR", FlipFlopKind::CaptureCell, "Q", &names(&["STFF", "BUF"]), &names(&["FF"])), ["FF", "STFF", "FFR"]);
+        assert_eq!(candidate_cells(&libs, "FF", FlipFlopKind::LaunchCell, "Q", &names(&["BUF", "MACRO", "LAT"]), &none), ["FF", "MACRO"]);
+        assert_eq!(candidate_cells(&libs, "FF", FlipFlopKind::CaptureCell, "Q", &names(&["MACRO", "FF"]), &none), ["FF"]);
+        // Across libraries: the read order (the reference's address order is not reproducible).
+        let mut two = libs_of(register_library());
+        let mut second = register_library();
+        second.cells = second.cells.into_iter().map(|(k, mut c)| { c.name = format!("{k}_L"); (format!("{k}_L"), c) }).collect();
+        second.cell_order = second.cell_order.iter().map(|c| format!("{c}_L")).collect();
+        two.libs.push(second);
+        assert_eq!(candidate_cells(&two, "FF", FlipFlopKind::CaptureCell, "Q", &names(&["FF_L", "STFF"]), &none), ["FF", "STFF", "FF_L"]);
     }
 
-    fn estimator(checks: Vec<PreparedSetupHoldCheck>) -> SequentialTimingEstimator {
-        SequentialTimingEstimator { candidates: vec!["A".into(), "B".into()], checks, prepare_failure_reason: "", data_ports: vec!["D".into()] }
+    /// A library with a two-bit register (two ff groups, one clock-to-output arc per bit) and a
+    /// single-bit one.
+    fn bank_library() -> vyges_sta::liberty::Library {
+        let t = |kind: &str| format!("{kind} (scalar) {{ values (\"0.1\") ; }}");
+        let gate = format!("{} {} {} {}", t("cell_rise"), t("cell_fall"), t("rise_transition"), t("fall_transition"));
+        let check = format!("{} {}", t("rise_constraint"), t("fall_constraint"));
+        let edge = format!("timing () {{ related_pin : \"CK\" ; timing_type : rising_edge ; {gate} }}");
+        let d = |p: &str| format!("pin ({p}) {{ direction : input ; capacitance : 0.001 ; timing () {{ related_pin : \"CK\" ; timing_type : setup_rising ; {check} }} }}");
+        let text = format!(
+            r#"library (b) {{ delay_model : table_lookup ; time_unit : "1ns" ; capacitive_load_unit (1, pf) ;
+            cell (MB) {{ ff (IQ0, IQN0) {{ clocked_on : "CK" ; next_state : "D0" ; }} ff (IQ1, IQN1) {{ clocked_on : "CK" ; next_state : "D1" ; }}
+              pin (CK) {{ direction : input ; clock : true ; capacitance : 0.001 ; }} {d0} {d1}
+              pin (Q0) {{ direction : output ; function : "IQ0" ; {edge} }} pin (Q1) {{ direction : output ; function : "IQ1" ; {edge} }}
+              pin (T) {{ direction : output ; function : "D0" ; }} }}
+            }}"#,
+            d0 = d("D0"),
+            d1 = d("D1"),
+        );
+        vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()
     }
 
-    /// Rules (`estimate`): a prepare failure is the reason for every candidate; a cell that is not
-    /// a candidate is `sequential_missing_candidate_cell`; with no checks every candidate is legal
-    /// with no loss (`sequential_estimate_legal`).
+    /// Rule (`kindFor`): a capture-cell target's single-bit flip-flop is a capture cell; a bank is
+    /// a bank whichever pin nominated it, even an output without a clock-to-output arc; a
+    /// path-driver target needs a register output, else the reject names why.
     #[test]
-    fn with_no_checks_every_candidate_is_legal_and_failures_name_their_reason() {
-        let libs = Libs { libs: Vec::new(), scenes: vec!["default".into()], scene_libs: Vec::new(), link_scene: None, ..Default::default() };
-        let e = estimator(Vec::new());
-        assert_eq!(e.estimate(&libs, "B"), SequentialResult { legal: true, weighted_side_slack_loss: 0.0, max_side_slack_loss: 0.0, reason: "sequential_estimate_legal" });
-        assert_eq!(e.estimate(&libs, "C"), SequentialResult::reject("sequential_missing_candidate_cell"));
-        let mut failed = estimator(Vec::new());
-        failed.prepare_failure_reason = "sequential_missing_check_context";
-        assert_eq!(failed.estimate(&libs, "A"), SequentialResult::reject("sequential_missing_check_context"));
+    fn the_kind_comes_from_the_target_view_and_the_bits() {
+        let regs = register_library();
+        let bank = bank_library();
+        assert_eq!(kind_for(regs.cells.get("FF"), true, Some("Q")), Ok(FlipFlopKind::CaptureCell));
+        assert_eq!(kind_for(regs.cells.get("FF"), false, Some("Q")), Ok(FlipFlopKind::LaunchCell));
+        assert_eq!(kind_for(regs.cells.get("BUF"), false, Some("Z")), Err(RegisterOutputReject::NoClkToQ));
+        assert_eq!(kind_for(regs.cells.get("LAT"), true, Some("Q")), Err(RegisterOutputReject::LatchGroup));
+        assert!(is_register_bank(bank.cells.get("MB")));
+        assert_eq!(kind_for(bank.cells.get("MB"), true, Some("Q0")), Ok(FlipFlopKind::Bank));
+        assert_eq!(kind_for(bank.cells.get("MB"), false, Some("Q1")), Ok(FlipFlopKind::Bank));
+        // A bank is excused only the missing clock-to-output arc, not another reject.
+        assert_eq!(kind_for(bank.cells.get("MB"), false, None), Err(RegisterOutputReject::NoCellOrOutput));
     }
 
-    /// Rule (`estimate`): a check whose candidate has no check model cannot be scored
-    /// (`sequential_missing_candidate_model`), even with its inputs unchanged.
-    #[test]
-    fn a_candidate_without_a_check_model_is_unscorable() {
-        let libs = Libs { libs: Vec::new(), scenes: vec!["default".into()], scene_libs: Vec::new(), link_scene: None, ..Default::default() };
-        let mut clock = input(0.0);
-        clock.ideal_clock = true;
-        let check = PreparedSetupHoldCheck { mm: MAX, data: input(1e-12), clock, clock_check_slew_input: None, candidate_check_models: vec![None, None], related_out_cap: 0.0, baseline_check_margin: 0.0, check_derate: 1.0, baseline_slack: 0.0, setup: true, data_pin: "r/D".into(), data_rf: 0, clock_pin: "r/CK".into(), clock_rf: 0, scene: 0 };
-        assert_eq!(estimator(vec![check]).estimate(&libs, "A"), SequentialResult::reject("sequential_missing_candidate_model"));
+    /// A data pin driven by a top-level port of 1 kOhm, with a candidate that adds `dcap`.
+    fn port_input(dcap: f32) -> PreparedPinTiming {
+        PreparedPinTiming { mm: Some(MAX), driver: PinDriver::TopLevelPort, port_drive_resistance: 1e3, current_connected_input_cap: 1e-15, candidate_connected_input_caps: vec![1e-15, 1e-15 + dcap], slew: 2e-12, ..PreparedPinTiming::default() }
     }
 
-    /// Rule (`estimate`'s weighting): the loss counts fully at or below zero slack (before or
-    /// after) and fades linearly to nothing over 10 ps of slack; legality fails only below the
-    /// lesser of zero and the slack now, less 0.001 ps.
+    fn ideal_clock() -> PreparedPinTiming {
+        PreparedPinTiming { mm: Some(vyges_sta::liberty::MIN), driver: PinDriver::IdealClock, candidate_connected_input_caps: vec![0.0, 0.0], ..PreparedPinTiming::default() }
+    }
+
+    /// Rules (`estimateInputTimingForCap`): an ideal clock never moves; an unchanged load moves
+    /// nothing whatever the driver; a top-level port moves the arrival by its drive resistance
+    /// times the load change and keeps the slew; an unmodelled driver, or the flip-flop's own
+    /// output, cannot be scored for a changed load.
     #[test]
-    fn the_side_weight_fades_over_ten_picoseconds_of_slack() {
-        let weight = |baseline: f64, after: f64| (1.0 - baseline.min(after) / SIDE_SLACK_WEIGHT_CUTOFF).clamp(0.0, 1.0);
-        assert_eq!(weight(-1e-12, 5e-12), 1.0);
-        assert_eq!(weight(20e-12, 15e-12), 0.0);
-        assert!((weight(8e-12, 5e-12) - 0.5).abs() < 1e-12);
-        let violates = |baseline: f64, after: f64| after < 0.0f64.min(baseline) - SIDE_SLACK_VIOLATION_TOLERANCE;
-        assert!(!violates(5e-12, 0.0));
-        assert!(violates(5e-12, -0.002e-12));
-        assert!(!violates(-3e-12, -3.0005e-12));
-        assert!(violates(-3e-12, -3.002e-12));
+    fn a_port_driver_moves_the_arrival_by_its_drive_resistance() {
+        let libs = libs_of(register_library());
+        assert_eq!(estimate_input_timing_for_cap(&libs, &ideal_clock(), f32::NAN), Some((0.0, 0.0)));
+        let port = port_input(1e-14);
+        assert_eq!(estimate_input_timing_for_cap(&libs, &port, 1e-15), Some((0.0, 2e-12)));
+        let (delta, slew) = estimate_input_timing_for_cap(&libs, &port, 1.1e-14).unwrap();
+        assert!((delta - 1e-11).abs() < 1e-15 && slew == 2e-12, "{delta} {slew}");
+        let unmodeled = PreparedPinTiming { driver: PinDriver::Unmodeled, ..port.clone() };
+        assert_eq!(estimate_input_timing_for_cap(&libs, &unmodeled, 1.1e-14), None);
+        let own = PreparedPinTiming { driver: PinDriver::OwnClkToQ, ..port };
+        assert_eq!(estimate_input_timing_for_cap(&libs, &own, 1.1e-14), None);
+    }
+
+    /// An estimator of FF's setup checks, each `(baseline slack, data load change, gain check)`,
+    /// its candidates FF (unchanged) and FFX (the changes).
+    fn checks_estimator(libs: &Libs, points: &[(f64, f32, bool)]) -> SequentialTimingEstimator {
+        let ff = libs.link_cell("FF").unwrap();
+        let set = ff.arc_sets.iter().position(|s| s.role == Role::Setup && s.to == "D").unwrap();
+        let model = GateModelRef { scene: 0, cell: "FF".into(), set, arc: 0 };
+        let margin = check_margin(libs, Some(&model), 0.0, 2e-12, 0.0).unwrap();
+        let checks = points
+            .iter()
+            .map(|&(base, dcap, gain)| PreparedSetupHoldCheck { mm: MAX, data: port_input(dcap), clock: ideal_clock(), own_launch_clock: None, clock_check_slew_input: None, candidate_check_models: vec![Some(model.clone()), Some(model.clone())], related_out_cap: 0.0, baseline_check_margin: margin, check_derate: 1.0, baseline_slack: base, setup: true, ignore_clock_latency: false, gain_check: gain })
+            .collect();
+        SequentialTimingEstimator { kind: FlipFlopKind::CaptureCell, candidates: vec!["FF".into(), "FFX".into()], checks, prepare_failure: "", rules: SideSlackRules::default(), launches: Vec::new(), target_pin: None, input_nets: InputNetLoads::default(), keeps_output_limits: vec![true, true], side_pins: Vec::new(), prepared_pins: None }
+    }
+
+    fn close(a: f32, b: f64) -> bool {
+        (f64::from(a) - b).abs() < 1e-16
+    }
+
+    /// Rules (`estimate`): the score is the change of the worst slack over every point; when that
+    /// does not drop, the larger of it and the target's own gain bounded by the change of the
+    /// points' summed slack below the margin. A swap that lowers the worst point scores that drop.
+    #[test]
+    fn the_score_is_the_worst_slack_or_the_bounded_target_gain() {
+        let libs = libs_of(register_library());
+        let r = checks_estimator(&libs, &[(-100e-12, -2e-14, true), (-180e-12, 0.0, false)]).estimate(&libs, "FFX");
+        assert!(r.legal && r.reason == "sequential_estimate_legal");
+        assert!(close(r.worst_gain, 0.0) && close(r.target_gain, 20e-12) && close(r.gain, 20e-12), "{r:?}");
+        let r = checks_estimator(&libs, &[(-100e-12, -2e-14, true), (-180e-12, 0.0, false), (-50e-12, 1.5e-14, false)]).estimate(&libs, "FFX");
+        assert!(close(r.gain, 5e-12), "another failing point's loss bounds the gain: {r:?}");
+        let r = checks_estimator(&libs, &[(-100e-12, -2e-14, true), (-180e-12, 1e-14, false)]).estimate(&libs, "FFX");
+        assert!(r.legal && close(r.worst_gain, -10e-12) && close(r.gain, -10e-12), "a lower worst slack is the score: {r:?}");
+        let r = checks_estimator(&libs, &[(-100e-12, -2e-14, true)]).estimate(&libs, "FF");
+        assert!(close(r.gain, 0.0), "the current cell moves nothing: {r:?}");
+    }
+
+    /// Rule (`NegativeSlackGain` at `SideSlackRules::slack_margin`): a point below the setup
+    /// margin counts as failing, so lifting a point at +5 ps under a 15 ps margin is a gain.
+    #[test]
+    fn a_point_below_the_setup_margin_is_failing() {
+        let libs = libs_of(register_library());
+        let mut e = checks_estimator(&libs, &[(5e-12, -2e-14, true), (-180e-12, 0.0, false)]);
+        assert!(close(e.estimate(&libs, "FFX").gain, 0.0));
+        e.rules.slack_margin = 15e-12;
+        assert!(close(e.estimate(&libs, "FFX").gain, 10e-12), "{:?}", e.estimate(&libs, "FFX"));
+    }
+
+    /// Rules (`estimate`, `candidateIndex`): a prepare failure is every candidate's reason; a cell
+    /// that is not a candidate is `sequential_missing_candidate_cell`; a candidate that breaks an
+    /// output limit is `sequential_output_limit`; without a point of the target's own the swap is
+    /// `sequential_missing_endpoint_check`; an unscorable point is
+    /// `sequential_missing_candidate_model`.
+    #[test]
+    fn unscorable_swaps_name_their_reason() {
+        let libs = libs_of(register_library());
+        let e = checks_estimator(&libs, &[(-100e-12, -2e-14, true)]);
+        assert_eq!(e.estimate(&libs, "BUF").reason, "sequential_missing_candidate_cell");
+        let mut failed = e.clone();
+        failed.prepare_failure = "sequential_clock_source";
+        assert_eq!(failed.estimate(&libs, "FFX"), SequentialResult::reject("sequential_clock_source"));
+        let mut limited = e.clone();
+        limited.keeps_output_limits = vec![true, false];
+        assert_eq!(limited.estimate(&libs, "FFX").reason, "sequential_output_limit");
+        assert_eq!(limited.estimate(&libs, "FF").reason, "sequential_estimate_legal");
+        assert_eq!(checks_estimator(&libs, &[(-100e-12, -2e-14, false)]).estimate(&libs, "FFX").reason, "sequential_missing_endpoint_check");
+        let mut unmodeled = e;
+        unmodeled.checks[0].data.driver = PinDriver::Unmodeled;
+        assert_eq!(unmodeled.estimate(&libs, "FFX").reason, "sequential_missing_candidate_model");
+    }
+
+    /// Rule (`OutputLimitSlacks::worsens`): a candidate may not make a limit fail, or fail by
+    /// more than the current cell does; a limit already failing by as much, or still met, is kept.
+    #[test]
+    fn an_output_limit_may_not_fail_or_fail_more() {
+        let slacks = |cap: f32, rise: f32| OutputLimitSlacks { cap, slew: [rise, f32::INFINITY] };
+        assert!(slacks(-1.0, f32::INFINITY).worsens(&slacks(f32::INFINITY, f32::INFINITY)));
+        assert!(slacks(-2.0, 1.0).worsens(&slacks(-1.0, 1.0)));
+        assert!(!slacks(-1.0, 1.0).worsens(&slacks(-1.0, 1.0)));
+        assert!(!slacks(0.5, 0.0).worsens(&slacks(1.0, 1.0)));
+        assert!(slacks(1.0, -0.1).worsens(&slacks(1.0, 1.0)));
     }
 }

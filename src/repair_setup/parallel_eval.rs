@@ -1371,7 +1371,7 @@ impl Repair<'_, '_> {
         // OpenROAD #12554 (77a4931be5): with VtSwapMt in the sequence the batches also evaluate
         // the capture flip-flops of the scanned endpoints (`collectCaptureCellTargets`). Not
         // modelled: refused.
-        if self.pe_move_enabled(Move::VtSwap) {
+        if self.pe_move_enabled(Move::VtSwap) && !pe_12554_probe() {
             return Err(Stop::refused("RSZ-ABSENT", "PARALLEL_EVAL with VT swap: the capture flip-flop targets of OpenROAD #12554 are not modelled (-skip_vt_swap runs)".into()));
         }
         let mut pe = self.pe_start(marker)?;
@@ -3646,26 +3646,17 @@ fn vt_swap_mt_estimate_of(target: &Target, d: &crate::delay_estimator::DelayEsti
     Ok(e)
 }
 
-/// `MoveCandidate::chargeCellSwapSideCosts`: with a sequential timing estimator on the target
-/// (`seq`, its estimate of the replacement) its weighted loss comes off first — the penalty and
-/// the max loss recorded, the score the gain left; an illegal side, or a gain left
-/// at or below zero, rejects (the side's reason, else `sequential_non_improving`), tail-admissible
-/// for a legal side with a positive own gain. Then, when the estimate charged side paths, their
-/// loss likewise (`side_loss_non_improving`).
+/// `MoveCandidate::chargeCellSwapSideCosts`: a sequential side (`seq`, the target's sequential
+/// estimate of the replacement) is refused until the #12554 scoring is ported. When the estimate
+/// charged side paths, their loss comes off the gain (`side_loss_non_improving` at or below zero,
+/// tail-admissible with a positive own gain).
 fn charge_cell_swap_side_costs(target: &Target, d: &crate::delay_estimator::DelayEstimate, seq: Option<SequentialResult>, e: &mut Estimate) -> Result<(), Stop> {
-    debug_assert_eq!(seq.is_some(), target.sequential_estimator.is_some(), "the caller estimates the side exactly when the target has an estimator");
-    let mut adjusted_gain = d.arrival_impr;
-    if let Some(side) = seq {
-        e.sequential_penalty = Some(side.weighted_side_slack_loss);
-        adjusted_gain -= side.weighted_side_slack_loss;
-        e.score = adjusted_gain;
-        if !side.legal || adjusted_gain <= 0.0 {
-            e.legal = false;
-            e.reason = if side.legal { "sequential_non_improving" } else { side.reason };
-            e.tail_admissible = side.legal && d.arrival_impr > 0.0;
-            return Ok(());
-        }
+    if seq.is_some() {
+        // OpenROAD #12554 rewrote how a flip-flop swap is scored (`sequentialSwapEstimate`): not
+        // yet ported.
+        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the cell swap scoring of OpenROAD #12554 is not modelled", target.inst)));
     }
+    let mut adjusted_gain = d.arrival_impr;
     if d.side_paths_evaluated > 0 {
         e.side_loss = Some(d.side_loss);
         adjusted_gain -= d.side_loss;
@@ -4428,7 +4419,7 @@ fn build_load_split_model(input: &mut SplitLoadInput, g: &vyges_sta::graph::Grap
         if crate::delay_estimator::delay_inf(slack) {
             continue;
         }
-        input.moved_loads.push(crate::delay_estimator::SideLoad { pin: pin.clone(), slack, weight: crate::delay_estimator::side_load_weight(pin, weights) });
+        input.moved_loads.push(crate::delay_estimator::SideLoad { pin: pin.clone(), slack, weight: crate::delay_estimator::side_load_weight(pin, weights), on_target: false });
     }
     let meters_per_dbu = 1.0 / (f64::from(ctx.dbu) * 1e6);
     input.target_wire_cap_saved = (cap_per_meter * meters_per_dbu * f64::from((all_box.half_perimeter() - kept_box.half_perimeter()).max(0))) as f32;
@@ -4767,62 +4758,151 @@ fn pe_prepare_estimator_context(target: &mut Target, gs: &[vyges_sta::graph::Gra
     }
 }
 
-/// Whether the sequential estimator below is the b6cfa691 pin's (OpenROAD #12554): not yet, so a
-/// flip-flop target is refused; the f11b4276 port stays for the re-port to start from.
+/// Whether the moves' use of the sequential estimator is the b6cfa691 pin's (OpenROAD #12554):
+/// not yet — the estimator is, the VtSwapMt and SizeUpMt scoring on it is not — so a flip-flop
+/// target is refused.
 const SEQUENTIAL_ESTIMATOR_AT_PIN: bool = false;
 
-/// `prepareSequentialEstimator`: once, with a context — `SequentialTimingEstimator::prepare`
-/// (none unless the target is a flip-flop), its candidates the target's swappable and
-/// VT-equivalent cells. Returns the estimator's trace lines.
-#[allow(clippy::too_many_arguments)]
-fn pe_prepare_sequential_estimator(target: &mut Target, gs: &[vyges_sta::graph::Graph<'_>], ss: &[vyges_sta::search::Search<'_, '_>], cs: &[std::collections::BTreeSet<usize>], design: &dyn super::Design, ctx: &super::Ctx<'_>, inputs: &PrepareInputs<'_>) -> Result<String, Stop> {
-    if target.sequential_estimator.is_some() || target.estimator_context.is_none() {
-        return Ok(String::new());
-    }
-    if !crate::sequential_timing::is_flip_flop(ctx.libs.link_cell(&target.cell)) {
-        return Ok(String::new());
-    }
-    // OpenROAD #12554 (82c6e5b39c) rewrote the estimator: every flip-flop swap scored by its
-    // worst setup slack, multi-bit banks, a top-level-port driver at its drive resistance. Not
-    // re-ported: a flip-flop target is refused rather than scored by the old rules.
-    if !SEQUENTIAL_ESTIMATOR_AT_PIN {
-        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the sequential timing estimator of OpenROAD #12554 is not modelled", target.inst)));
-    }
-    let swappable = ctx.sizing.swappable_cells(&target.cell)?;
-    let vt_equiv = ctx.sizing.vt_equiv_cells(&target.cell, ctx.vt_category_count);
-    let parasitics = |scene: usize| design.parasitics(scene);
-    let timer = crate::sequential_timing::Timer { libs: ctx.libs, gs, ss, parasitics: &parasitics, equiv: inputs.equiv, dont_use: inputs.dont_use, clock_pins: cs, pin_id: inputs.pin_id, master_pins: ctx.master_pins };
-    let output = target.driver_pin.rsplit_once('/').map_or("", |(_, port)| port);
-    target.sequential_estimator = crate::sequential_timing::SequentialTimingEstimator::prepare(&timer, &target.inst, &target.cell, output, &swappable, &vt_equiv);
-    Ok(target.sequential_estimator.as_ref().map(|e| pe_sequential_lines(&target.driver_pin, e, ctx.libs)).unwrap_or_default())
+/// A correlation probe (`VYGES_RSZ_PE_12554_PROBE` set): the #12554 refusals are lifted so the
+/// decision trace can be compared with the reference's up to the first rule not yet ported, which
+/// still refuses.
+fn pe_12554_probe() -> bool {
+    std::env::var_os("VYGES_RSZ_PE_12554_PROBE").is_some_and(|v| !v.is_empty())
 }
 
-/// The VYGP `seqprep`, `seqchk` and `seqest` lines of a prepared sequential estimator: its
-/// failure, data ports, candidates (by name) and check count; each check's end, slack, margin,
-/// derate, related load, candidate models and inputs; each candidate's estimate.
-fn pe_sequential_lines(drv: &str, e: &crate::sequential_timing::SequentialTimingEstimator, libs: &crate::preamble::Libs) -> String {
-    use crate::sequential_timing::PreparedInputTiming;
-    let mm_name = |mm: usize| if mm == MAX { "max" } else { "min" };
-    let input = |i: &PreparedInputTiming| {
-        let caps: Vec<String> = i.candidate_connected_input_caps.iter().map(|c| e9(*c)).collect();
-        let drv = i.driver.as_ref().map_or("-".to_string(), |d| {
-            let merge: Vec<String> = d.output_slew_merge_arcs.iter().map(|m| format!("{}/{}", e9(m.input_slew), e9(m.current_model_slew))).collect();
-            format!("{}/{}/{}/{}/{}/{}/n{}/{}", d.arc.cell, e9(d.load_cap), e9(d.input_slew), e9(d.current_model_delay), e9(d.current_model_slew), e9(i.delay_derate), i.driver_gate_models.len(), merge.join(";"))
-        });
-        format!("{}:ideal={}:slew={}:cur={}:caps={}:drv={}", mm_name(i.mm), u8::from(i.ideal_clock), e9(i.slew), e9(i.current_connected_input_cap), caps.join(";"), drv)
+/// `prepareSequentialEstimator`: once — a capture-cell target always, a path-driver target with a
+/// context — `SequentialTimingEstimator::prepare` with the side slack rules (a capture-cell
+/// target's from the worst slack and the config, a path-driver target's from its context) at the
+/// run's setup margin, the input-net side loads when the config charges fanin side loss, and
+/// whether the instance sources a clock. Returns the estimator's trace lines.
+#[allow(clippy::too_many_arguments)]
+fn pe_prepare_sequential_estimator(target: &mut Target, gs: &[vyges_sta::graph::Graph<'_>], ss: &[vyges_sta::search::Search<'_, '_>], cs: &[std::collections::BTreeSet<usize>], design: &dyn super::Design, ctx: &super::Ctx<'_>, inputs: &PrepareInputs<'_>) -> Result<String, Stop> {
+    use crate::sequential_timing::{SequentialTimingEstimator, SideSlackRules, TargetView};
+    if target.sequential_estimator.is_some() || (!target.capture_cell && target.estimator_context.is_none()) {
+        return Ok(String::new());
+    }
+    let cfg = inputs.cfg;
+    let mut rules = match (&target.estimator_context, target.capture_cell) {
+        (Some(c), false) => SideSlackRules { side_slack_floor: c.side_slack_floor, side_floor_margin: c.side_floor_margin, fanin_side_loss_weight: c.fanin_side_loss_weight, slack_margin: 0.0 },
+        _ => SideSlackRules { side_slack_floor: inputs.wns, side_floor_margin: cfg.side_floor_margin, fanin_side_loss_weight: cfg.fanin_side_loss_weight, slack_margin: 0.0 },
     };
-    let mut s = format!("VYGP|seqprep|{drv}|fail={}|ports={}|cands={}|checks={}\n", e.prepare_failure_reason, e.data_ports.join(","), e.candidates.join(","), e.checks.len());
-    for (i, c) in e.checks.iter().enumerate() {
+    rules.slack_margin = ctx.margin;
+    let fanin = crate::delay_estimator::FaninSideLoadOptions { critical_load_pins: inputs.crit, off_path_weight: cfg.fanin_side_offpath_weight };
+    let output = target.driver_pin.rsplit_once('/').map(|(_, p)| p);
+    let kind = crate::sequential_timing::kind_for(ctx.libs.link_cell(&target.cell), target.capture_cell, output);
+    let swappable = if kind.is_ok() { ctx.sizing.swappable_cells(&target.cell)? } else { Vec::new() };
+    let vt_equiv = if kind.is_ok() { ctx.sizing.vt_equiv_cells(&target.cell, ctx.vt_category_count) } else { Vec::new() };
+    if kind.is_ok() && ctx.generated_clocks {
+        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {} with a generated clock: the instances on its source path (ClockSourceInstances) are not modelled", target.inst)));
+    }
+    // `ClockSourceInstances::contains`: an output of the instance that is a clock in some scene.
+    let clock_source = kind.is_ok() && pe_instance_drives_a_clock(gs, ss, ctx, &target.inst, &target.cell);
+    let parasitics = |scene: usize| design.parasitics(scene);
+    let slack = |scene: usize, v: usize, rf: Option<usize>| {
+        let g = &gs[scene];
+        let v0 = if scene == 0 { Some(v) } else { (0..gs[0].vertices.len()).position(|x| gs[0].vertices[x].is_driver == g.vertices[v].is_driver && gs[0].vname_is(x, &g.vname(v))) };
+        v0.map_or(super::INF, |v0| super::slack_over_scenes(gs, ss, v0, vyges_sta::liberty::MAX, rf))
+    };
+    let timer = crate::sequential_timing::Timer { libs: ctx.libs, gs, ss, parasitics: &parasitics, equiv: inputs.equiv, dont_use: inputs.dont_use, clock_pins: cs, pin_id: inputs.pin_id, master_pins: ctx.master_pins, limits: ctx.limits, slack: &slack };
+    let view = TargetView { inst: &target.inst, cell: &target.cell, pin: &target.driver_pin, capture_cell: target.capture_cell, endpoint_pin: &target.endpoint_pin, scene: Some(target.scene) };
+    let prepared = SequentialTimingEstimator::prepare(&timer, &view, rules, cfg.fanin_side_loss.then_some(&fanin), clock_source, &swappable, &vt_equiv).map_err(|what| Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: {what} is not modelled", target.inst)))?;
+    let lines = match prepared {
+        Err(reject) => format!("VYGP|sprep|{}|kind=none|cap={}|reject={}\n", target.driver_pin, u8::from(target.capture_cell), reject.name()),
+        Ok(e) => {
+            let lines = pe_sequential_lines(&target.driver_pin, &e, ctx.libs);
+            // OpenROAD #12554 also changed how SizeUpMt and VtSwapMt use the estimator; until
+            // that is ported a flip-flop target is refused.
+            if !SEQUENTIAL_ESTIMATOR_AT_PIN && !pe_12554_probe() {
+                return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the moves' use of the sequential timing estimator of OpenROAD #12554 is not modelled", target.inst)));
+            }
+            target.sequential_estimator = Some(e);
+            lines
+        }
+    };
+    Ok(lines)
+}
+
+/// `ClockSourceInstances::contains` without a generated clock: an output pin of the instance that
+/// is a clock in some scene.
+fn pe_instance_drives_a_clock(gs: &[vyges_sta::graph::Graph<'_>], ss: &[vyges_sta::search::Search<'_, '_>], ctx: &super::Ctx<'_>, inst: &str, cell: &str) -> bool {
+    let Some(lc) = ctx.libs.link_cell(cell) else { return false };
+    lc.ports.iter().filter(|p| p.direction.drives()).any(|p| {
+        let pin = format!("{inst}/{}", p.name);
+        gs.iter().zip(ss).any(|(g, s)| (0..g.vertices.len()).find(|&x| g.vertices[x].is_driver && g.vname_is(x, &pin)).is_some_and(|x| s.is_clock(x)))
+    })
+}
+
+/// The VYGP printer's view of a prepared pin (`vygPinTiming`).
+fn pe_pin_timing(p: &crate::sequential_timing::PreparedPinTiming) -> String {
+    let caps: Vec<String> = p.candidate_connected_input_caps.iter().map(|c| e9(*c)).collect();
+    let models: String = p.candidate_clk_to_q_models.iter().map(|m| if m.is_some() { '1' } else { '0' }).collect();
+    let merge: Vec<String> = p.driver_stage.output_slew_merge_arcs.iter().map(|m| format!("{}/{}", e9(m.input_slew), e9(m.current_model_slew))).collect();
+    let mm = match p.mm {
+        Some(MAX) => "max",
+        Some(_) => "min",
+        None => "-",
+    };
+    let d = &p.driver_stage;
+    format!(
+        "{mm}:{}:slew={}:cur={}:caps={}:in={}:load={}:cmd={}:cms={}:der={}:r={}:g={}:q={models}:merge={}",
+        p.driver.name(),
+        e9(p.slew),
+        e9(p.current_connected_input_cap),
+        caps.join(";"),
+        e9(d.input_slew),
+        e9(d.load_cap),
+        e9(d.current_model_delay),
+        e9(d.current_model_slew),
+        e9(p.delay_derate),
+        e9(p.port_drive_resistance),
+        p.driver_gate_models.len(),
+        merge.join(";")
+    )
+}
+
+/// The VYGP `spins`, `sprep`, `schk` and `slaunch` lines of a prepared sequential estimator, then
+/// each candidate's `sestc` / `sestl` point deltas and `sest` estimate.
+fn pe_sequential_lines(drv: &str, e: &crate::sequential_timing::SequentialTimingEstimator, libs: &crate::preamble::Libs) -> String {
+    let mut s = String::new();
+    if let Some((constrained, outputs, gain)) = &e.prepared_pins {
+        s += &format!("VYGP|spins|constrained={}|outputs={}|gain={}\n", constrained.join(","), outputs.join(","), gain.as_deref().unwrap_or("-"));
+    }
+    let keeps: String = e.keeps_output_limits.iter().map(|k| if *k { '1' } else { '0' }).collect();
+    s += &format!(
+        "VYGP|sprep|{drv}|kind={}|fail={}|cands={}|checks={}|launches={}|tpin={}|side={}|keeps={keeps}\n",
+        e.kind.index(),
+        e.prepare_failure,
+        e.candidates.join(","),
+        e.checks.len(),
+        e.launches.len(),
+        e.target_pin.as_deref().unwrap_or("-"),
+        e.side_pins.join(",")
+    );
+    for (k, c) in e.checks.iter().enumerate() {
         let models: String = c.candidate_check_models.iter().map(|m| if m.is_some() { '1' } else { '0' }).collect();
         s += &format!(
-            "VYGP|seqchk|{drv}|{i}|setup={}|data={}{}|clk={}{}|scene={}|mm={}|rel=-|slack={}|margin={}|cderate={}|rcap={}|models={models}|D={}|C={}|S={}\n",
-            u8::from(c.setup), c.data_pin, rf_short(c.data_rf), c.clock_pin, rf_short(c.clock_rf), libs.scenes.get(c.scene).map_or("default", String::as_str), mm_name(c.mm),
-            e9d(c.baseline_slack), e9(c.baseline_check_margin), e9(c.check_derate), e9(c.related_out_cap), input(&c.data), input(&c.clock), c.clock_check_slew_input.as_ref().map_or("-".to_string(), input),
+            "VYGP|schk|{drv}|{k}|setup={}|gain={}|ilat={}|base={}|margin={}|cder={}|rcap={}|models={models}|D={}|C={}|L={}|S={}\n",
+            u8::from(c.setup),
+            u8::from(c.gain_check),
+            u8::from(c.ignore_clock_latency),
+            e9d(c.baseline_slack),
+            e9(c.baseline_check_margin),
+            e9(c.check_derate),
+            e9(c.related_out_cap),
+            pe_pin_timing(&c.data),
+            pe_pin_timing(&c.clock),
+            c.own_launch_clock.as_ref().map_or("-".to_string(), pe_pin_timing),
+            c.clock_check_slew_input.as_ref().map_or("-".to_string(), pe_pin_timing),
         );
     }
+    for (k, l) in e.launches.iter().enumerate() {
+        s += &format!("VYGP|slaunch|{drv}|{k}|out={}|base={}|Q={}|K={}\n", l.output_pin, e9d(l.baseline_slack), pe_pin_timing(&l.clk_to_q), pe_pin_timing(&l.launch_clock));
+    }
     for cell in &e.candidates {
-        let r = e.estimate(libs, cell);
-        s += &format!("VYGP|seqest|{drv}|{cell}|legal={}|w={}|m={}|reason={}\n", u8::from(r.legal), e9(r.weighted_side_slack_loss), e9(r.max_side_slack_loss), r.reason);
+        let r = e.estimate_traced(libs, cell, &mut |check, k, delta| {
+            s += &format!("VYGP|{}|{cell}|{k}|{}\n", if check { "sestc" } else { "sestl" }, delta.map_or("-".to_string(), e9d));
+        });
+        s += &format!("VYGP|sest|{drv}|{cell}|legal={}|gain={}|worst={}|target={}|reason={}\n", u8::from(r.legal), e9(r.gain), e9(r.worst_gain), e9(r.target_gain), r.reason);
     }
     s
 }
@@ -5527,25 +5607,16 @@ mod tests {
         assert_eq!((e.score, e.raw_gain), (2.0, Some(3.0)));
     }
 
-    // Rules (MoveCandidate::chargeCellSwapSideCosts with a sequential timing estimator): its
-    // weighted loss comes off the gain first and is recorded with the max loss; the score is the
-    // gain left times the scale. An illegal side rejects with the side's reason; a legal side
-    // leaving no gain is sequential_non_improving; either is tail-admissible only for a legal side
-    // with a positive own gain. A legal side with gain left goes on to the side-path loss.
+    // OpenROAD #12554 rewrote how a flip-flop swap is scored on its sequential estimator
+    // (`sequentialSwapEstimate`); until that is ported a sequential side refuses rather than being
+    // scored by the old weighted-loss rule.
     #[test]
-    fn a_sequential_target_pays_its_side_checks_first() {
+    fn a_sequential_side_is_refused_until_the_new_scoring_is_ported() {
         use crate::delay_estimator::FailReason as F;
-        let mut t = with_context(target_at(0));
-        t.sequential_estimator = Some(crate::sequential_timing::SequentialTimingEstimator { candidates: Vec::new(), checks: Vec::new(), prepare_failure_reason: "", data_ports: Vec::new() });
-        let side = |legal: bool, w: f32, m: f32, reason: &'static str| Some(SequentialResult { legal, weighted_side_slack_loss: w, max_side_slack_loss: m, reason });
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side(false, 0.5, 1.0, "sequential_setup_violation"), 2.0).unwrap();
-        assert_eq!((e.legal, e.score, e.reason, e.tail_admissible, e.sequential_penalty), (false, 0.75, "sequential_setup_violation", false, Some(0.5)));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side(true, 2.0, 2.0, "sequential_estimate_legal"), 2.0).unwrap();
-        assert_eq!((e.legal, e.score, e.reason, e.tail_admissible), (false, 0.0, "sequential_non_improving", true));
-        let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 1, 2.5), side(true, 0.0, 0.0, "sequential_estimate_legal"), 2.0).unwrap();
-        assert_eq!((e.legal, e.score, e.reason, e.tail_admissible, e.side_loss, e.sequential_penalty), (false, -0.5, "side_loss_non_improving", true, Some(2.5), Some(0.0)));
-        let e = vt_swap_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side(true, 0.5, 0.5, "sequential_estimate_legal"), 1.0).unwrap();
-        assert_eq!((e.legal, e.score, e.reason, e.sequential_penalty), (true, 1.5, "estimate_legal", Some(0.5)));
+        let t = with_context(target_at(0));
+        let side = Some(SequentialResult { legal: true, gain: 1.0, worst_gain: 0.0, target_gain: 1.0, reason: "sequential_estimate_legal" });
+        assert!(size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side, 2.0).is_err());
+        assert!(vt_swap_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side, 1.0).is_err());
     }
 
     // replacementFitsInputCapBudgets: per budget, the replacement port's largest max cap (0 without
@@ -6021,7 +6092,7 @@ mod tests {
     #[test]
     fn each_move_guards_its_own_side_pins() {
         use crate::delay_estimator::{EstimatorContext, FaninSideNet, SideLoad};
-        let load = |pin: &str| SideLoad { pin: pin.into(), slack: 0.0, weight: 1.0 };
+        let load = |pin: &str| SideLoad { pin: pin.into(), slack: 0.0, weight: 1.0, on_target: false };
         let mut t = target_at(2);
         let mut ctx = EstimatorContext::new(2);
         ctx.fanin_side_nets = vec![
