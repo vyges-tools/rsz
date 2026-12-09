@@ -216,6 +216,13 @@ pub fn is_flip_flop(cell: Option<&Cell>) -> bool {
     has_register_output
 }
 
+/// `RepairTargetCollector::isCaptureCellPin` for the cell's `port`: a flip-flop or register bank,
+/// not a clock gate (its swap would move every register it gates), with a Liberty setup check
+/// (exactly setup, not recovery) into the port.
+pub fn is_capture_cell_port(cell: &Cell, port: &str) -> bool {
+    !cell.is_clock_gate && is_flip_flop(Some(cell)) && cell.arc_sets.iter().any(|s| s.to == port && s.role == Role::Setup)
+}
+
 /// `SequentialTimingEstimator::isRegisterBank`: a flip-flop with more than one storage bit (the
 /// reference expands an `ff_bank` into one sequential per bit).
 pub fn is_register_bank(cell: Option<&Cell>) -> bool {
@@ -707,6 +714,24 @@ mod tests {
         assert_eq!(generic_role(Role::LatchDtoQ), Role::LatchDtoQ);
         assert_eq!(generic_role(Role::Recovery), Role::Setup);
         assert_eq!(generic_role(Role::RegSetClr), Role::RegSetClr);
+    }
+
+    /// Rule (`RepairTargetCollector::isCaptureCellPin`): a capture cell is a flip-flop (a
+    /// statetable register included) that is not a clock gate, at a port with an exact setup
+    /// check into it — a recovery check on an asynchronous clear does not make one, nor does a
+    /// latch's data input or a macro's.
+    #[test]
+    fn a_capture_cell_port_has_a_setup_check_on_a_flip_flop() {
+        let lib = register_library();
+        let at = |cell: &str, port: &str| is_capture_cell_port(&lib.cells[cell], port);
+        assert!(at("FF", "D"));
+        assert!(at("STFF", "D"));
+        assert!(at("FFR", "D"));
+        assert!(!at("FFR", "RN"), "recovery is not setup");
+        assert!(!at("FF", "CK"));
+        assert!(!at("LAT", "D"), "a latch is no flip-flop");
+        assert!(!at("CG", "E"), "a clock gate is never a capture cell");
+        assert!(!at("MACRO", "D"), "no register function");
     }
 
     fn input(slew: f32) -> PreparedInputTiming {

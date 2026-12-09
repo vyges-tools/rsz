@@ -70,6 +70,8 @@ pub struct Ctx<'a> {
     pub master_pins: &'a HashMap<String, Vec<String>>,
     pub ssdc: &'a vyges_sta::sdc::Sdc,
     pub clock_sources: &'a [String],
+    /// The SDC defines a generated clock (`ClockSourceInstances` walks its source path).
+    pub generated_clocks: bool,
     /// Some clock is ideal (not every clock propagated).
     pub ideal_clock: bool,
     /// The sources of the clocks that stay ideal (`ClkNetwork::isIdealClock` per clock, est

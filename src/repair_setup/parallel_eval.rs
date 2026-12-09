@@ -439,6 +439,9 @@ pub struct Target {
     /// constrained input is the violating endpoint, named by one of its outputs (`driver_pin`);
     /// else the path-driver view.
     pub capture_cell: bool,
+    /// A capture-cell target: the instances driving its endpoint's data net (top-level ports
+    /// excluded), which its impact depends on.
+    pub capture_driver_insts: Vec<String>,
     /// The path's transition at the driver.
     pub driver_rf: usize,
     /// The driver's index in its expanded path, root first.
@@ -516,7 +519,6 @@ pub struct Estimate {
     pub tail_admissible: bool,
     pub side_loss: Option<f32>,
     pub sequential_penalty: Option<f32>,
-    pub sequential_side_loss: Option<f32>,
 }
 
 /// `MoveImpact`: complete or not (false when an estimator could not enumerate every read and
@@ -2441,19 +2443,8 @@ impl Repair<'_, '_> {
             let chunk_end = scope.target_endpoints.min(next_endpoint + chunk_endpoints);
             let chunk = self.pe_collect_targets(pe, next_endpoint, chunk_end, &mut visited_pins)?;
             pe_trace(&format!("VYGP|chunk|{}|{next_endpoint}|{chunk_end}|{}\n", pe.batch_index, chunk.len()));
+            self.pe_evaluate_chunk(pe, &mut pool, chunk)?;
             next_endpoint = chunk_end;
-            if !chunk.is_empty() {
-                let mut chunk = chunk;
-                pe_prewarm_targets(&chunk);
-                self.pe_prepare_targets(pe, &mut chunk)?;
-                let generated = self.pe_generate_candidates(pe, &mut chunk)?;
-                let evaluations = pe_estimate_targets(pe, &chunk, generated);
-                if let Some(m) = pe.generators.iter().find(|&&m| !generate_modelled(m)) {
-                    return Err(Stop::refused("RSZ-ABSENT", format!("repair_timing -phases PARALLEL_EVAL: candidate generation for {} (generate, estimate) is not modelled", m.name())));
-                }
-                pool.adopt(chunk);
-                pool.append(evaluations);
-            }
             // The selection so far decides whether another chunk is needed; a batch cut short by
             // the score floor still takes another chunk.
             pe_select_batch(pe, &mut pool, scope.batch_cap)?;
@@ -2462,12 +2453,118 @@ impl Repair<'_, '_> {
             }
             pe_event("batch_eval_chunks_extended", "", "", 1);
         }
+        // The cells of the scanned endpoints are prepared only when their moves can enter the
+        // batch: most batches fill with path-driver moves and skip them.
+        let should = pe_should_evaluate_capture_cells(pe, &pool.selection, scope.batch_cap);
+        pe_trace(&format!(
+            "VYGP|capeval|{}|should={}|sel={}|cap={}|gen={}|stalled={}|next={next_endpoint}\n",
+            pe.batch_index,
+            u8::from(should),
+            pool.selection.evaluation_indices.len(),
+            scope.batch_cap,
+            u8::from(pe_has_capture_cell_generator(pe)),
+            u8::from(pe_stall_wns_stalled(pe))
+        ));
+        if should {
+            let chunk = self.pe_collect_capture_cell_targets(pe, next_endpoint)?;
+            self.pe_evaluate_chunk(pe, &mut pool, chunk)?;
+            pe_select_batch(pe, &mut pool, scope.batch_cap)?;
+        }
         pe.work.add_endpoints(next_endpoint);
         pe_event("batch_endpoints_evaluated", "", "", next_endpoint);
         if !pool.targets.is_empty() {
             pe_record_selection(&pool);
         }
         Ok(pool)
+    }
+
+    /// `evaluateChunk`: an empty chunk adds nothing; else its targets are prewarmed and prepared
+    /// on the timer, their candidates generated and estimated, and both appended to the pool.
+    fn pe_evaluate_chunk(&mut self, pe: &mut ParallelEval, pool: &mut BatchPool, mut chunk: Vec<Target>) -> Result<(), Stop> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        pe_prewarm_targets(&chunk);
+        self.pe_prepare_targets(pe, &mut chunk)?;
+        let generated = self.pe_generate_candidates(pe, &mut chunk)?;
+        let evaluations = pe_estimate_targets(pe, &chunk, generated);
+        if let Some(m) = pe.generators.iter().find(|&&m| !generate_modelled(m)) {
+            return Err(Stop::refused("RSZ-ABSENT", format!("repair_timing -phases PARALLEL_EVAL: candidate generation for {} (generate, estimate) is not modelled", m.name())));
+        }
+        pool.adopt(chunk);
+        pool.append(evaluations);
+        Ok(())
+    }
+
+    /// `SetupParallelEvalPolicy::collectCaptureCellTargets`: the collector's capture-cell targets
+    /// of the scanned endpoints `[0, end)`, the cells `isEditableLogicStdCell` accepts.
+    fn pe_collect_capture_cell_targets(&mut self, pe: &mut ParallelEval, end_endpoint: usize) -> Result<Vec<Target>, Stop> {
+        let targets = self.pe_collect_capture_cell_targets_of(pe, end_endpoint)?;
+        let mut t = String::new();
+        for target in &targets {
+            t.push_str(&format!("VYGP|captgt|{}|{}|ep={}|slack={}\n", pe.batch_index, target.driver_pin, target.endpoint_pin, e9(target.slack)));
+        }
+        t.push_str(&format!("VYGP|ev|capture_cell_targets_collected|metric=|move=|count={}\n", targets.len()));
+        pe_trace(&t);
+        Ok(targets)
+    }
+
+    /// `RepairTargetCollector::collectCaptureCellTargets`: the violating endpoints, stably sorted by
+    /// fuzzy slack as for the path-driver targets, `[0, end)` of them in order; one target per cell
+    /// — the first of a cell's endpoints that makes one (a multi-bit register owns several). The
+    /// cell checks come first (seen, `isCaptureCellPin`, valid), then the endpoint's worst path,
+    /// then `makeCaptureCellTarget`: a cell that sources a clock is none, and the target is named by
+    /// the cell's first output pin in pin order, none without one.
+    fn pe_collect_capture_cell_targets_of(&mut self, _pe: &mut ParallelEval, end_endpoint: usize) -> Result<Vec<Target>, Stop> {
+        let mut violated: Vec<(String, f32)> = self.collector_ends.clone();
+        violated.sort_by(|a, b| if fuzzy::less(a.1, b.1) { std::cmp::Ordering::Less } else if fuzzy::less(b.1, a.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+        violated.truncate(end_endpoint.min(violated.len()));
+        let ctx = self.ctx;
+        let dont_touch = self.design.net_info().dont_touch_insts.clone();
+        // Per endpoint, on the timer as the scan left it: its cell's facts.
+        let edits = self.design.take_timer_edits();
+        let facts: Vec<CaptureCellFacts> = super::timed_all(ctx, self.design.as_design(), &mut self.timer, edits, |gs, ss, _cs| {
+            let g = &gs[0];
+            let mut index: HashMap<String, (Option<usize>, Option<usize>)> = HashMap::new();
+            for v in 0..g.vertices.len() {
+                let e = index.entry(g.vname(v)).or_default();
+                if g.vertices[v].is_driver { e.1 = Some(v) } else { e.0 = Some(v) }
+            }
+            violated.iter().map(|(pin, _)| capture_cell_facts(ctx, gs, ss, &index, pin)).collect::<Result<Vec<_>, Stop>>()
+        })?;
+        let want: Vec<String> = violated.iter().zip(&facts).filter(|(_, f)| f.capture && f.valid(&dont_touch, self)).map(|((p, _), _)| p.clone()).collect();
+        let edits = self.design.take_timer_edits();
+        let snap = super::snapshot(ctx, self.design.as_design(), &want, &mut self.timer, edits)?;
+        let mut visited_cells: HashSet<String> = HashSet::new();
+        let mut targets = Vec::new();
+        let mut t = String::new();
+        for (index, ((pin, slack), f)) in violated.iter().zip(&facts).enumerate() {
+            let verdict = if visited_cells.contains(&f.inst) {
+                "visited"
+            } else if !f.capture {
+                "not_capture"
+            } else if !f.valid(&dont_touch, self) {
+                "invalid"
+            } else if let Some(view) = snap.paths.get(pin) {
+                if ctx.generated_clocks {
+                    return Err(Stop::refused("RSZ-ABSENT", "PARALLEL_EVAL capture-cell targets with a generated clock: the instances on its source path (ClockSourceInstances) are not modelled".into()));
+                }
+                match (&f.output, f.clock_source) {
+                    (_, true) => "clock_source",
+                    (None, false) => "no_output",
+                    (Some(output), false) => {
+                        visited_cells.insert(f.inst.clone());
+                        targets.push(capture_cell_target(f, output, pin, *slack, view));
+                        "target"
+                    }
+                }
+            } else {
+                "no_path"
+            };
+            t.push_str(&format!("VYGP|capep|{index}|{pin}|{}|{verdict}\n", e9(*slack)));
+        }
+        pe_trace(&t);
+        Ok(targets)
     }
 
     /// `OptimizationPolicy::prepareTargets`: the mask of what the run's generators read, then
@@ -2833,6 +2930,7 @@ fn pe_collect_path_driver_targets(pe: &mut ParallelEval, view: &PathView, path_s
                 endpoint_pin: endpoint_pin.clone(),
                 violated_endpoint_pin: violated.clone(),
                 capture_cell: false,
+                capture_driver_insts: Vec::new(),
                 driver_rf: stage.rf,
                 path_index: index,
                 load_pin: seg.stages.get(index + 1).map(|s| s.pin.clone()),
@@ -2859,6 +2957,115 @@ fn pe_collect_path_driver_targets(pe: &mut ParallelEval, view: &PathView, path_s
         }
     }
     targets
+}
+
+/// What `collectCaptureCellTargets` reads of an endpoint's cell.
+struct CaptureCellFacts {
+    inst: String,
+    cell: String,
+    /// `isCaptureCellPin`.
+    capture: bool,
+    /// The cell's first output pin in pin order (`makeCaptureCellTarget`'s name for the target).
+    output: Option<String>,
+    /// `ClockSourceInstances::contains` for an output that is a clock in some scene.
+    clock_source: bool,
+    /// The instances driving the endpoint's net, top-level ports excluded.
+    data_driver_insts: Vec<String>,
+}
+
+impl CaptureCellFacts {
+    /// The collector's `is_valid_cell`: `Resizer::isEditableLogicStdCell`.
+    fn valid(&self, dont_touch: &std::collections::BTreeSet<String>, repair: &Repair<'_, '_>) -> bool {
+        !dont_touch.contains(&self.inst) && repair.pe_is_editable_logic_std_cell(&self.cell)
+    }
+}
+
+/// The facts of the cell owning endpoint `pin` (`index`: each vertex name's load and driver
+/// vertices in the first scene's graph). A top-level port, or a pin without a liberty port, is
+/// no capture cell. A cell with an `ff_bank` / `latch_bank` group is refused: its storage bits
+/// are not read, so whether it is a flip-flop cannot be decided.
+fn capture_cell_facts(ctx: &super::Ctx<'_>, gs: &[vyges_sta::graph::Graph<'_>], ss: &[vyges_sta::search::Search<'_, '_>], index: &HashMap<String, (Option<usize>, Option<usize>)>, pin: &str) -> Result<CaptureCellFacts, Stop> {
+    let g = &gs[0];
+    let mut f = CaptureCellFacts { inst: String::new(), cell: String::new(), capture: false, output: None, clock_source: false, data_driver_insts: Vec::new() };
+    let Some((inst, port)) = pin.rsplit_once('/') else { return Ok(f) };
+    let Some(v) = index.get(pin).and_then(|e| e.0) else { return Ok(f) };
+    f.inst = inst.to_string();
+    let Some(cell) = g.vertices[v].cell.as_deref() else { return Ok(f) };
+    f.cell = cell.to_string();
+    let Some(lc) = ctx.libs.link_cell(cell) else { return Ok(f) };
+    if lc.port(port).is_none() {
+        return Ok(f);
+    }
+    if lc.has_seq_bank {
+        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL capture-cell target {pin}: a cell with an ff_bank or latch_bank group ({cell}) is not modelled")));
+    }
+    f.capture = crate::sequential_timing::is_capture_cell_port(lc, port);
+    if !f.capture {
+        return Ok(f);
+    }
+    let is_output = |p: &str| lc.port(p).is_some_and(|p| matches!(p.direction, vyges_sta::liberty::Direction::Output | vyges_sta::liberty::Direction::Tristate | vyges_sta::liberty::Direction::Bidirect));
+    let outputs: Vec<String> = ctx.master_pins.get(cell).map(|ps| ps.iter().filter(|p| is_output(p)).map(|p| format!("{inst}/{p}")).collect()).unwrap_or_default();
+    f.output = outputs.first().cloned();
+    f.clock_source = outputs.iter().any(|o| {
+        (0..gs.len()).any(|k| {
+            let gk = &gs[k];
+            (0..gk.vertices.len()).find(|&x| gk.vertices[x].is_driver && gk.vname_is(x, o)).is_some_and(|x| ss[k].is_clock(x))
+        })
+    });
+    for &e in g.in_edges[v].iter() {
+        let edge = &g.edges[e];
+        if matches!(edge.kind, vyges_sta::graph::EdgeKind::Wire) && !g.is_port(edge.from) {
+            let name = g.vname(edge.from);
+            let driver = name.rsplit_once('/').map_or(name.as_str(), |(i, _)| i).to_string();
+            append_unique(&mut f.data_driver_insts, Some(driver));
+        }
+    }
+    Ok(f)
+}
+
+/// `makeCaptureCellTarget`'s target: the capture-cell view, named by `output`, its endpoint the
+/// violating one, at the scene of the endpoint's worst path, with the endpoint's slack.
+fn capture_cell_target(f: &CaptureCellFacts, output: &str, pin: &str, slack: f32, view: &PathView) -> Target {
+    Target {
+        driver_pin: output.to_string(),
+        endpoint_pin: pin.to_string(),
+        violated_endpoint_pin: pin.to_string(),
+        capture_cell: true,
+        capture_driver_insts: f.data_driver_insts.clone(),
+        driver_rf: view.stages.last().map_or(0, |s| s.rf),
+        path_index: 0,
+        load_pin: None,
+        slack,
+        fanout: 0,
+        scene: view.scene,
+        inst: f.inst.clone(),
+        cell: f.cell.clone(),
+        path: view.chain.clone(),
+        path_start: view.start,
+        latch_data_path: None,
+        estimator_context: None,
+        sequential_estimator: None,
+        prepare_why: String::new(),
+        unbuffer_gain: None,
+        swap_pins_input: None,
+        input_cap_budgets: None,
+        split_load_input: None,
+        size_down_fanout_loads: Vec::new(),
+        rebuffer_net: None,
+        rebuffer_load_timing: Vec::new(),
+        plan: Vec::new(),
+    }
+}
+
+/// `hasGeneratorFor(kCaptureCellView)`: VtSwapMt is the one move that takes capture-cell targets.
+fn pe_has_capture_cell_generator(pe: &ParallelEval) -> bool {
+    pe.generators.contains(&Move::VtSwap)
+}
+
+/// `shouldEvaluateCaptureCells`: a capture-cell move can enter the batch — a generator takes the
+/// targets, and the selection left a slot or the stalled WNS reserves one.
+fn pe_should_evaluate_capture_cells(pe: &ParallelEval, selection: &BatchSelection, batch_cap: i32) -> bool {
+    pe_has_capture_cell_generator(pe) && ((selection.evaluation_indices.len() as i32) < batch_cap || pe_stall_wns_stalled(pe))
 }
 
 /// See [`Repair::pe_plan_facts`].
@@ -3098,7 +3305,7 @@ fn rebuffer_mt_estimate(libs: &crate::preamble::Libs, context: &EstimatorContext
 fn rebuffer_mt_estimate_of(d: &crate::delay_estimator::DelayEstimate, min_score: f32) -> Estimate {
     use crate::delay_estimator::FailReason;
     let raw_score = d.arrival_impr - d.side_loss;
-    let mut e = Estimate { legal: false, score: raw_score, raw_gain: None, reason: d.reason.name(), tail_admissible: false, side_loss: (d.side_paths_evaluated > 0).then_some(d.side_loss), sequential_penalty: None, sequential_side_loss: None };
+    let mut e = Estimate { legal: false, score: raw_score, raw_gain: None, reason: d.reason.name(), tail_admissible: false, side_loss: (d.side_paths_evaluated > 0).then_some(d.side_loss), sequential_penalty: None };
     if !d.legal {
         if matches!(d.reason, FailReason::EstimateNonImproving | FailReason::SideSlackFloorViolation) {
             e.raw_gain = Some(d.arrival_impr);
@@ -3164,7 +3371,7 @@ fn unbuffer_mt_generate(target: &Target, impact: impl FnOnce() -> MoveImpact) ->
 
 /// `UnbufferMtCandidate::estimate`: always legal, scored by the prepared gain.
 fn unbuffer_mt_estimate(gain: f32) -> Estimate {
-    Estimate { legal: true, score: gain, raw_gain: Some(gain), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None }
+    Estimate { legal: true, score: gain, raw_gain: Some(gain), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None }
 }
 
 /// `UnbufferMtCandidate::impact`: the base impact, complete; the buffer written and in the effect
@@ -3243,12 +3450,12 @@ fn swap_pins_mt_generate(target: &Target, names: &ImpactNames<'_>) -> Vec<Candid
 /// below zero (`side_loss_non_improving`).
 fn swap_pins_mt_estimate(input: &SwapPinsInput, swap: &SwapPinsEquivalent, context: Option<&crate::delay_estimator::EstimatorContext>) -> Estimate {
     let gain = input.input_delay - swap.delay;
-    let plain = |legal: bool| Estimate { legal, score: gain, raw_gain: Some(gain), reason: if legal { "estimate_legal" } else { "estimate_non_improving" }, tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None };
+    let plain = |legal: bool| Estimate { legal, score: gain, raw_gain: Some(gain), reason: if legal { "estimate_legal" } else { "estimate_non_improving" }, tail_admissible: false, side_loss: None, sequential_penalty: None };
     let (Some(_), Some(context)) = (&swap.pin, context) else { return plain(gain > 0.0) };
     let victim_after = swap.slack - gain;
     let side_loss = context.fanin_side_loss_weight * (swap.slack.min(0.0) - victim_after.min(0.0));
     let adjusted_gain = gain - side_loss;
-    let mut e = Estimate { legal: adjusted_gain > 0.0, score: adjusted_gain, raw_gain: Some(gain), reason: "estimate_legal", tail_admissible: false, side_loss: Some(side_loss), sequential_penalty: None, sequential_side_loss: None };
+    let mut e = Estimate { legal: adjusted_gain > 0.0, score: adjusted_gain, raw_gain: Some(gain), reason: "estimate_legal", tail_admissible: false, side_loss: Some(side_loss), sequential_penalty: None };
     if gain <= 0.0 {
         e.legal = false;
         e.reason = "estimate_non_improving";
@@ -3408,9 +3615,9 @@ fn size_up_mt_estimate_of(target: &Target, d: &crate::delay_estimator::DelayEsti
     use crate::delay_estimator::FailReason;
     let score = d.arrival_impr;
     if !d.legal {
-        return Ok(Estimate { legal: false, score: cost_scaled(score, cost_divisor), raw_gain: (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr), reason: d.reason.name(), tail_admissible: d.reason == FailReason::DualRfNonImproving && score > 0.0, side_loss: None, sequential_penalty: None, sequential_side_loss: None });
+        return Ok(Estimate { legal: false, score: cost_scaled(score, cost_divisor), raw_gain: (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr), reason: d.reason.name(), tail_admissible: d.reason == FailReason::DualRfNonImproving && score > 0.0, side_loss: None, sequential_penalty: None });
     }
-    let mut e = Estimate { legal: d.legal, score, raw_gain: Some(d.arrival_impr), reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None };
+    let mut e = Estimate { legal: d.legal, score, raw_gain: Some(d.arrival_impr), reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None };
     charge_cell_swap_side_costs(target, d, seq, &mut e)?;
     e.score = cost_scaled(e.score, cost_divisor);
     Ok(e)
@@ -3431,9 +3638,9 @@ fn vt_swap_mt_estimate_of(target: &Target, d: &crate::delay_estimator::DelayEsti
     use crate::delay_estimator::FailReason;
     if !d.legal {
         let raw = (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr);
-        return Ok(Estimate { legal: false, score: raw.map_or(0.0, |s| cost_scaled(s, cost_divisor)), raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None });
+        return Ok(Estimate { legal: false, score: raw.map_or(0.0, |s| cost_scaled(s, cost_divisor)), raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None });
     }
-    let mut e = Estimate { legal: true, score: d.arrival_impr, raw_gain: Some(d.arrival_impr), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None };
+    let mut e = Estimate { legal: true, score: d.arrival_impr, raw_gain: Some(d.arrival_impr), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None };
     charge_cell_swap_side_costs(target, d, seq, &mut e)?;
     e.score = cost_scaled(e.score, cost_divisor);
     Ok(e)
@@ -3450,7 +3657,6 @@ fn charge_cell_swap_side_costs(target: &Target, d: &crate::delay_estimator::Dela
     let mut adjusted_gain = d.arrival_impr;
     if let Some(side) = seq {
         e.sequential_penalty = Some(side.weighted_side_slack_loss);
-        e.sequential_side_loss = Some(side.max_side_slack_loss);
         adjusted_gain -= side.weighted_side_slack_loss;
         e.score = adjusted_gain;
         if !side.legal || adjusted_gain <= 0.0 {
@@ -3570,7 +3776,7 @@ fn fits_delay_budget(delay_budget: f32, worst_delay_change: f32) -> bool {
 /// score scale. No side costs.
 fn size_down_fanout_mt_estimate_of(d: &crate::delay_estimator::DelayEstimate) -> Estimate {
     let raw = (d.legal || d.reason == crate::delay_estimator::FailReason::EstimateNonImproving).then_some(d.arrival_impr);
-    Estimate { legal: d.legal, score: d.arrival_impr, raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None }
+    Estimate { legal: d.legal, score: d.arrival_impr, raw_gain: raw, reason: d.reason.name(), tail_admissible: false, side_loss: None, sequential_penalty: None }
 }
 
 /// `SplitLoadMtGenerator::generate`: one split when `prepareInputs` left an input.
@@ -3597,7 +3803,7 @@ fn split_load_mt_estimate(libs: &crate::preamble::Libs, context: &crate::delay_e
     use crate::delay_estimator::{self as de, FailReason};
     let stage = context.target();
     let mut d = de::estimate_load_change(libs, context, input.target_load_delta);
-    let none = Estimate { legal: false, score: 0.0, raw_gain: None, reason: "", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None };
+    let none = Estimate { legal: false, score: 0.0, raw_gain: None, reason: "", tail_admissible: false, side_loss: None, sequential_penalty: None };
     if !d.legal {
         return Estimate { score: d.arrival_impr, raw_gain: (d.reason == FailReason::EstimateNonImproving).then_some(d.arrival_impr), reason: d.reason.name(), ..none };
     }
@@ -3613,7 +3819,7 @@ fn split_load_mt_estimate(libs: &crate::preamble::Libs, context: &crate::delay_e
 /// loss is above zero; scored by that times the scale.
 fn split_load_mt_score(d: &crate::delay_estimator::DelayEstimate) -> Estimate {
     let gain = d.arrival_impr - d.side_loss;
-    let mut e = Estimate { legal: d.legal && gain > 0.0, score: gain, raw_gain: Some(d.arrival_impr), reason: d.reason.name(), tail_admissible: false, side_loss: Some(d.side_loss), sequential_penalty: None, sequential_side_loss: None };
+    let mut e = Estimate { legal: d.legal && gain > 0.0, score: gain, raw_gain: Some(d.arrival_impr), reason: d.reason.name(), tail_admissible: false, side_loss: Some(d.side_loss), sequential_penalty: None };
     if d.legal && gain <= 0.0 {
         e.reason = "side_loss_non_improving";
         e.tail_admissible = d.arrival_impr > 0.0;
@@ -3810,7 +4016,7 @@ fn pe_cand_line(batch: i32, driver_pin: &str, index: usize, c: &Candidate) -> St
     let list = |xs: &[String]| xs.iter().map(|x| format!(",{x}")).collect::<String>();
     format!(
         "VYGP|cand|{batch}|{driver_pin}|{index}|{}|legal={}|score={}|raw={}|reason={}|tail={}|side={}|seq={}|seqside={}|desc={}|impact={}:wi{}:wn{}:rp{}\n",
-        c.kind.name(), u8::from(e.legal), e9i(e.score), opt(e.raw_gain), e.reason, u8::from(e.tail_admissible), opt(e.side_loss), opt(e.sequential_penalty), opt(e.sequential_side_loss), c.desc,
+        c.kind.name(), u8::from(e.legal), e9i(e.score), opt(e.raw_gain), e.reason, u8::from(e.tail_admissible), opt(e.side_loss), opt(e.sequential_penalty), "-", c.desc,
         if i.complete { "c" } else { "i" }, list(&i.write_instances), list(&i.write_nets), list(&i.reconnect_pins)
     )
 }
@@ -3850,6 +4056,10 @@ const REBUFFER_MAX_FANOUT: usize = 20;
 /// `MoveGenerator::isApplicable` and its overrides. Every target here is in the path-driver
 /// view, which the base check asks for.
 fn pe_is_applicable(m: Move, target: &Target, facts: &PlanFacts) -> bool {
+    // `MoveGenerator::isApplicable`'s views: only VtSwapMt takes a capture-cell target.
+    if target.capture_cell && m != Move::VtSwap {
+        return false;
+    }
     match m {
         // UnbufferMtGenerator: the buffer and the stage that drives it on the path; a buffer's
         // liberty port; no move committed on it that blocks a removal.
@@ -3858,9 +4068,10 @@ fn pe_is_applicable(m: Move, target: &Target, facts: &PlanFacts) -> bool {
         // swap (not a buffer or inverter), and it may change and has not been swapped.
         // SizeUpMtGenerator: a changeable, unfixed instance with an estimator context.
         Move::SizeUp => !target.inst.is_empty() && !facts.dont_touch && !facts.fixed && target.estimator_context.is_some(),
-        // VtSwapMtGenerator (path-driver or instance view): a context, a changeable logic
-        // standard cell with a liberty cell, two VT categories, a master, and a VT equivalent.
-        Move::VtSwap => target.estimator_context.is_some() && !target.inst.is_empty() && !target.cell.is_empty() && !facts.dont_touch && facts.logic_std && facts.vt_swappable,
+        // VtSwapMtGenerator (path-driver or capture-cell view): a context or a sequential
+        // estimator, a changeable logic standard cell with a liberty cell, two VT categories, a
+        // master, and a VT equivalent.
+        Move::VtSwap => (target.estimator_context.is_some() || target.sequential_estimator.is_some()) && !target.inst.is_empty() && !target.cell.is_empty() && !facts.dont_touch && facts.logic_std && facts.vt_swappable,
         // SplitLoadMtGenerator: a context, more than kSplitLoadMinFanout (the legacy split's 8)
         // loads, and a net that accepts a buffer.
         Move::SplitLoad => target.estimator_context.is_some() && target.fanout > crate::clone::CLONE_MIN_FANOUT && facts.ok_to_buffer_net,
@@ -4888,6 +5099,7 @@ mod tests {
             endpoint_pin: "r1/D".into(),
             violated_endpoint_pin: "r1/D".into(),
             capture_cell: false,
+            capture_driver_insts: Vec::new(),
             driver_rf: 0,
             path_index,
             load_pin: None,
@@ -5117,7 +5329,7 @@ mod tests {
         let c = unbuffer_mt_generate(&t, MoveImpact::default);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].kind, c[0].desc.as_str()), (Move::Unbuffer, "remove"));
-        assert_eq!(c[0].estimate, Estimate { legal: true, score: 2.5e-11, raw_gain: Some(2.5e-11), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None });
+        assert_eq!(c[0].estimate, Estimate { legal: true, score: 2.5e-11, raw_gain: Some(2.5e-11), reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None });
     }
 
     // UnbufferMtCandidate::impact: complete; the buffer written; its input then output net
@@ -5169,7 +5381,7 @@ mod tests {
     #[test]
     fn estimate_target_keeps_the_first_of_equal_scores_and_admits_the_tail() {
         let unit = MtConfig { size_up_mt_score_scale: 1.0, ..MtConfig::default() };
-        let c = |kind: Move, legal: bool, tail: bool, score: f32| Candidate { kind, estimate: Estimate { legal, score, raw_gain: None, reason: "x", tail_admissible: tail, side_loss: None, sequential_penalty: None, sequential_side_loss: None }, desc: String::new(), impact: MoveImpact::default(), tree: None, rebuffer_side_pins: Vec::new() };
+        let c = |kind: Move, legal: bool, tail: bool, score: f32| Candidate { kind, estimate: Estimate { legal, score, raw_gain: None, reason: "x", tail_admissible: tail, side_loss: None, sequential_penalty: None }, desc: String::new(), impact: MoveImpact::default(), tree: None, rebuffer_side_pins: Vec::new() };
         let mut cs = vec![c(Move::Unbuffer, false, false, 9.0), c(Move::SizeUp, true, false, 2.0), c(Move::SwapPins, true, false, 2.0), c(Move::VtSwap, false, true, 3.0)];
         let mut strict = cs.clone();
         assert_eq!(estimate_target(&mut strict, false, &unit), Some(1));
@@ -5327,7 +5539,7 @@ mod tests {
         t.sequential_estimator = Some(crate::sequential_timing::SequentialTimingEstimator { candidates: Vec::new(), checks: Vec::new(), prepare_failure_reason: "", data_ports: Vec::new() });
         let side = |legal: bool, w: f32, m: f32, reason: &'static str| Some(SequentialResult { legal, weighted_side_slack_loss: w, max_side_slack_loss: m, reason });
         let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side(false, 0.5, 1.0, "sequential_setup_violation"), 2.0).unwrap();
-        assert_eq!((e.legal, e.score, e.reason, e.tail_admissible, e.sequential_penalty, e.sequential_side_loss), (false, 0.75, "sequential_setup_violation", false, Some(0.5), Some(1.0)));
+        assert_eq!((e.legal, e.score, e.reason, e.tail_admissible, e.sequential_penalty), (false, 0.75, "sequential_setup_violation", false, Some(0.5)));
         let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 0, 0.0), side(true, 2.0, 2.0, "sequential_estimate_legal"), 2.0).unwrap();
         assert_eq!((e.legal, e.score, e.reason, e.tail_admissible), (false, 0.0, "sequential_non_improving", true));
         let e = size_up_mt_estimate_of(&t, &delay_estimate(true, 2.0, F::EstimateLegal, 1, 2.5), side(true, 0.0, 0.0, "sequential_estimate_legal"), 2.0).unwrap();
@@ -5541,7 +5753,7 @@ mod tests {
     #[test]
     fn batch_candidates_are_the_best_of_each_evaluation_in_pool_order() {
         let pe = ParallelEval::new(for_parallel_eval(Effort::High), '*');
-        let cand = |score: f32, inst: &str| Candidate { kind: Move::SizeUp, estimate: Estimate { legal: true, score, raw_gain: None, reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None }, desc: String::new(), impact: MoveImpact { complete: true, write_instances: vec![inst.into()], ..MoveImpact::default() }, tree: None, rebuffer_side_pins: Vec::new() };
+        let cand = |score: f32, inst: &str| Candidate { kind: Move::SizeUp, estimate: Estimate { legal: true, score, raw_gain: None, reason: "estimate_legal", tail_admissible: false, side_loss: None, sequential_penalty: None }, desc: String::new(), impact: MoveImpact { complete: true, write_instances: vec![inst.into()], ..MoveImpact::default() }, tree: None, rebuffer_side_pins: Vec::new() };
         let mut targets = vec![target_at(0), target_at(1), target_at(2)];
         targets[2].slack = -3e-10;
         let evaluations = vec![TargetEvaluation { candidates: vec![cand(1.0, "a"), cand(2.0, "b")], best: Some(1) }, TargetEvaluation { candidates: vec![cand(5.0, "c")], best: None }, TargetEvaluation { candidates: vec![cand(3.0, "d")], best: Some(0) }];
@@ -5821,7 +6033,7 @@ mod tests {
             SwapPinsEquivalent { port: "B".into(), delay: 0.0, pin: Some("b1/B".into()), slack: 0.0 },
             SwapPinsEquivalent { port: "C".into(), delay: 0.0, pin: None, slack: 0.0 },
         ] });
-        let c = |kind: Move, desc: &str, sides: Vec<String>| Candidate { kind, estimate: Estimate { legal: true, score: 1.0, raw_gain: None, reason: "x", tail_admissible: false, side_loss: None, sequential_penalty: None, sequential_side_loss: None }, desc: desc.into(), impact: MoveImpact::default(), tree: None, rebuffer_side_pins: sides };
+        let c = |kind: Move, desc: &str, sides: Vec<String>| Candidate { kind, estimate: Estimate { legal: true, score: 1.0, raw_gain: None, reason: "x", tail_admissible: false, side_loss: None, sequential_penalty: None }, desc: desc.into(), impact: MoveImpact::default(), tree: None, rebuffer_side_pins: sides };
         let fanin = vec!["x/A".to_string(), "y/A".into(), "z/B".into()];
         assert_eq!(pe_guarded_side_pins(&c(Move::SizeUp, "BUF_X2", Vec::new()), &t), fanin);
         assert_eq!(pe_guarded_side_pins(&c(Move::VtSwap, "BUF_X1_LVT", Vec::new()), &t), fanin);
