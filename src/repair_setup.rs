@@ -2508,8 +2508,8 @@ struct MoveResult {
 struct Committer {
     committed: HashMap<Move, i64>,
     pending: HashMap<Move, i64>,
-    /// The instances each type touched: once touched, a later guard sees it even after the
-    /// journal level is restored (the reference keeps this "legacy" set on purpose).
+    /// The instances each type touched in committed levels. A restored level's touches are
+    /// unwound with it (OpenROAD #12575): only an accepted level's pending touches reach this set.
     committed_insts: HashMap<Move, BTreeSet<u32>>,
     pending_insts: HashMap<Move, Vec<u32>>,
     levels: Vec<Vec<(MoveResult, Vec<u32>)>>,
@@ -2530,7 +2530,6 @@ impl Committer {
         *self.pending.entry(r.kind).or_default() += r.count;
         for &i in ids {
             self.pending_insts.entry(r.kind).or_default().push(i);
-            self.committed_insts.entry(r.kind).or_default().insert(i);
         }
     }
 
@@ -6413,6 +6412,44 @@ pub(crate) fn touched_by_rebuffer(driver: String, inserted: Vec<String>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream rule (`MoveCommitter::recordAcceptedResult`, OpenROAD #12575; the gtest
+    /// NestedJournalTest.OuterRestoreUnwindsPendingMoves): a touch is recorded as pending only; a
+    /// journal restore that unrecords the move leaves no trace, so `hasMoves` no longer sees the
+    /// instance (before #12575 the touch also went straight into the committed set and stayed).
+    #[test]
+    fn a_restored_move_no_longer_blocks_its_instance() {
+        let mut c = Committer::default();
+        let r = MoveResult { kind: Move::SizeUp, count: 1, insts: vec!["a".into()] };
+        c.record(&r, &[7]);
+        assert!(c.has_moves(Move::SizeUp, 7));
+        c.unrecord(&r, &[7]);
+        assert_eq!(c.total(Move::SizeUp), 0);
+        assert!(!c.has_moves(Move::SizeUp, 7));
+        assert_eq!(c.blocking_buffer_removal(7), None);
+    }
+
+    /// Upstream rule (NestedJournalTest.NestedRestoreUnwindsInnerOnly after #12575): an inner
+    /// restore drops only the inner move's touch; the outer commit then makes the outer move's
+    /// touch committed, and the inner instance stays untouched for its type.
+    #[test]
+    fn an_inner_restore_unwinds_only_the_inner_touch() {
+        let mut c = Committer::default();
+        let a = MoveResult { kind: Move::SizeUp, count: 1, insts: vec!["a".into()] };
+        let b = MoveResult { kind: Move::Clone, count: 1, insts: vec!["b".into()] };
+        c.record(&a, &[1]);
+        c.record(&b, &[2]);
+        c.unrecord(&b, &[2]);
+        assert!(c.has_moves(Move::SizeUp, 1));
+        assert!(!c.has_moves(Move::Clone, 2));
+        c.accept_pending();
+        assert_eq!(c.committed(Move::SizeUp), 1);
+        assert_eq!(c.committed(Move::Clone), 0);
+        assert!(c.has_moves(Move::SizeUp, 1));
+        assert!(!c.has_moves(Move::Clone, 2));
+        assert_eq!(c.blocking_buffer_removal(2), None);
+        assert_eq!(c.blocking_buffer_removal(1), Some("it has been resized"));
+    }
 
     /// Rule (`BufferCandidate::apply` / `RebufferMtCandidate::apply`, OpenROAD #12398 / #12518):
     /// the move touches the driver and then each buffer it inserted, in insertion order.
