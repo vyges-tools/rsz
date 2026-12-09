@@ -483,8 +483,10 @@ pub fn preamble(seq: &[Move], violating: usize, repair_tns_end_percent: f64, pha
 }
 
 /// The phase names `Optimizer::makePolicyForPhase` knows, as its errors list them (upstream
-/// 32b4e4d06d7 added the experimental PARALLEL_EVAL, listed last with its tag).
-const VALID_PHASES: &str = "LEGACY, WNS, WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, LAST_GASP, CRIT_VT_SWAP, REROUTE, GLOBAL_SIZING, PARALLEL_EVAL (experimental)";
+/// 32b4e4d06d7 added the experimental PARALLEL_EVAL, listed last with its tag; OpenROAD #12230 /
+/// #12554 CAPTURE_VT_SWAP, a `SetupCritVtSwapPolicy` swapping only capture registers — known,
+/// its preamble modelled, its swaps not).
+const VALID_PHASES: &str = "LEGACY, WNS, WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, LAST_GASP, CRIT_VT_SWAP, CAPTURE_VT_SWAP, REROUTE, GLOBAL_SIZING, PARALLEL_EVAL (experimental)";
 
 /// What `Optimizer::run` does with a `-phases` / `-policy` list, as far as it is modelled.
 #[derive(Debug, Clone, PartialEq)]
@@ -535,7 +537,7 @@ pub fn phases_modelled(phases: &str) -> bool {
 
 /// A name `makePolicyForPhase` knows.
 pub fn is_phase_name(name: &str) -> bool {
-    matches!(name, "LEGACY" | "WNS" | "WNS_PATH" | "WNS_CONE" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "REROUTE" | "GLOBAL_SIZING" | "PARALLEL_EVAL")
+    matches!(name, "LEGACY" | "WNS" | "WNS_PATH" | "WNS_CONE" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "CAPTURE_VT_SWAP" | "REROUTE" | "GLOBAL_SIZING" | "PARALLEL_EVAL")
 }
 
 /// `makePolicyForPhase`'s error for a name it does not know (RSZ-0217).
@@ -559,7 +561,7 @@ pub fn phase_plan(phases: &str) -> PhasePlan {
         return PhasePlan::ParallelEval;
     }
     match first {
-        "LEGACY" | "WNS" | "WNS_PATH" | "WNS_CONE" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "REROUTE" => PhasePlan::LegacyPreamble { startpoints: first == "STARTPOINT_FANOUT" },
+        "LEGACY" | "WNS" | "WNS_PATH" | "WNS_CONE" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "CAPTURE_VT_SWAP" | "REROUTE" => PhasePlan::LegacyPreamble { startpoints: first == "STARTPOINT_FANOUT" },
         "GLOBAL_SIZING" | "PARALLEL_EVAL" => PhasePlan::Other,
         _ => PhasePlan::Error { code: "RSZ-0217", line: unknown_phase_line(first) },
     }
@@ -1093,7 +1095,7 @@ mod tests {
     fn phase_plans() {
         assert!(matches!(phase_plan(" "), PhasePlan::Error { code: "RSZ-0223", .. }));
         let PhasePlan::Error { line, .. } = phase_plan("BAD_PHASE WNS") else { panic!() };
-        assert_eq!(line, "[ERROR RSZ-0217] Unknown phase name 'BAD_PHASE'. Valid phase names are: LEGACY, WNS, WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, LAST_GASP, CRIT_VT_SWAP, REROUTE, GLOBAL_SIZING, PARALLEL_EVAL (experimental)");
+        assert_eq!(line, "[ERROR RSZ-0217] Unknown phase name 'BAD_PHASE'. Valid phase names are: LEGACY, WNS, WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, LAST_GASP, CRIT_VT_SWAP, CAPTURE_VT_SWAP, REROUTE, GLOBAL_SIZING, PARALLEL_EVAL (experimental)");
         assert_eq!(phase_plan("WNS_PATH BAD_PHASE LAST_GASP"), PhasePlan::LegacyPreamble { startpoints: false });
         assert_eq!(phase_plan("LEGACY"), PhasePlan::Legacy);
         assert_eq!(phase_plan("\tLEGACY "), PhasePlan::Legacy);

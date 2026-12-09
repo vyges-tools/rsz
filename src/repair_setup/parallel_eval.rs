@@ -1362,6 +1362,12 @@ pub fn reference_period(sdc: &vyges_sta::sdc::Sdc, initial_wns: f32) -> f32 {
 impl Repair<'_, '_> {
     /// `Optimizer::run` for the policy: `start`, then `iterate` until converged, then `finish`.
     pub(super) fn parallel_eval_policy(&mut self, marker: char) -> Result<(), Stop> {
+        // OpenROAD #12554 (77a4931be5): with VtSwapMt in the sequence the batches also evaluate
+        // the capture flip-flops of the scanned endpoints (`collectCaptureCellTargets`). Not
+        // modelled: refused.
+        if self.pe_move_enabled(Move::VtSwap) {
+            return Err(Stop::refused("RSZ-ABSENT", "PARALLEL_EVAL with VT swap: the capture flip-flop targets of OpenROAD #12554 are not modelled (-skip_vt_swap runs)".into()));
+        }
         let mut pe = self.pe_start(marker)?;
         while !pe.converged {
             self.pe_iterate(&mut pe)?;
@@ -4539,6 +4545,10 @@ fn pe_prepare_estimator_context(target: &mut Target, gs: &[vyges_sta::graph::Gra
     }
 }
 
+/// Whether the sequential estimator below is the b6cfa691 pin's (OpenROAD #12554): not yet, so a
+/// flip-flop target is refused; the f11b4276 port stays for the re-port to start from.
+const SEQUENTIAL_ESTIMATOR_AT_PIN: bool = false;
+
 /// `prepareSequentialEstimator`: once, with a context — `SequentialTimingEstimator::prepare`
 /// (none unless the target is a flip-flop), its candidates the target's swappable and
 /// VT-equivalent cells. Returns the estimator's trace lines.
@@ -4549,6 +4559,12 @@ fn pe_prepare_sequential_estimator(target: &mut Target, gs: &[vyges_sta::graph::
     }
     if !crate::sequential_timing::is_flip_flop(ctx.libs.link_cell(&target.cell)) {
         return Ok(String::new());
+    }
+    // OpenROAD #12554 (82c6e5b39c) rewrote the estimator: every flip-flop swap scored by its
+    // worst setup slack, multi-bit banks, a top-level-port driver at its drive resistance. Not
+    // re-ported: a flip-flop target is refused rather than scored by the old rules.
+    if !SEQUENTIAL_ESTIMATOR_AT_PIN {
+        return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the sequential timing estimator of OpenROAD #12554 is not modelled", target.inst)));
     }
     let swappable = ctx.sizing.swappable_cells(&target.cell)?;
     let vt_equiv = ctx.sizing.vt_equiv_cells(&target.cell, ctx.vt_category_count);

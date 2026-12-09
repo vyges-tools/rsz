@@ -56,7 +56,8 @@ fn check_and_mark_vt_swappable(ctx: &super::Ctx<'_>, dont_touch: &BTreeSet<Strin
 impl Repair<'_, '_> {
     /// `SetupCritVtSwapPolicy::iterate`.
     pub(super) fn crit_vt_swap_phase(&mut self) -> Result<(), Stop> {
-        if self.args.skip_crit_vt_swap || self.args.skip_vt_swap || self.ctx.vt_category_count < 2 {
+        // `hasVtSwapCells`: the dont_use VTs count (OpenROAD #12236)
+        if self.args.skip_crit_vt_swap || self.args.skip_vt_swap || self.ctx.vt_count_with_dont_use < 2 {
             return Ok(());
         }
         self.trk_capture_pre_phase_slack()?;
@@ -128,6 +129,7 @@ impl Repair<'_, '_> {
         let mut result: Vec<CritInst> = Vec::new();
         // Under a group, `findGroupFanout`'s side: whether its startpoints are inputs (None: any).
         let group_side = ctx.path_group.map(crate::path_group::group_starts_at_input);
+        let mut capture_refusal: Option<String> = None;
         super::timed_all(ctx, design.as_design(), &mut self.timer, edits, |gs, ss, cs| {
             let (g, s) = (&gs[0], &ss[0]);
             let parasitics = std::slice::from_ref(design.parasitics(0));
@@ -175,6 +177,18 @@ impl Repair<'_, '_> {
                             // iterator order (its master's terminals, as LEF orders them).
                             let out_pin = first_output_port(ctx.master_pins.get(cell).map(Vec::as_slice).unwrap_or_default(), |port| ctx.libs.link_cell(cell).and_then(|c| c.port(port)).map(|p| p.direction))
                                 .and_then(|port| (0..g.vertices.len()).find(|&u| g.vertices[u].port() == Some(port) && matches!(&g.vertices[u].conn, Conn::Inst(j, _) if j == k)).map(|u| g.vname(u)));
+                            // OpenROAD #12230 (b6cfa691): a register reached through its data pin
+                            // that is not critical by its outputs is critical by its setup check
+                            // (`captureSlack`: the worst slack at its checked, non-clock inputs) and
+                            // swapped to the VT that shortens that check (`bestCaptureVtCell`,
+                            // `captureSetupGain`). Not modelled: refused where it would apply.
+                            if !fuzzy::less(inst_slack, margin) && group_fanout.is_none() {
+                                let capture = g.vertices.iter().enumerate().filter(|(u, ux)| !ux.is_driver && matches!(&ux.conn, Conn::Inst(j, _) if j == k) && !cs[0].contains(u) && g.in_edges[*u].iter().any(|&e| g.is_check(e))).map(|(u, _)| s.slack_of(u, MAX, None)).fold(f32::MAX, f32::min);
+                                if capture_vt_swap_applies(inst_slack, capture, margin) {
+                                    capture_refusal.get_or_insert_with(|| format!("CRIT_VT_SWAP on {inst}: a register critical by its setup check, swapped to the VT that shortens it (OpenROAD #12230 capture cells): not modelled"));
+                                    return false;
+                                }
+                            }
                             if fuzzy::less(inst_slack, margin) && crit_set.insert(inst.clone()) {
                                 endpoint_insts += 1;
                                 let mut fanin_caps = Vec::new();
@@ -208,8 +222,17 @@ impl Repair<'_, '_> {
             }
             Ok(())
         })?;
+        if let Some(r) = capture_refusal {
+            return Err(Stop::refused("RSZ-ABSENT", r));
+        }
         Ok(result)
     }
+}
+
+/// `traverseFaninCone`'s capture test (OpenROAD #12230): an instance not critical by its
+/// outputs whose checked data inputs violate the margin.
+fn capture_vt_swap_applies(inst_slack: f32, capture_slack: f32, margin: f32) -> bool {
+    !fuzzy::less(inst_slack, margin) && fuzzy::less(capture_slack, margin)
 }
 
 /// `SetupCritVtSwapPolicy::outputPin`: the first of the instance's pins (`pinIterator`, its
@@ -399,6 +422,16 @@ mod tests {
     /// Rule (`SetupCritVtSwapPolicy::drivesClock` / the fanin walk, OpenROAD #12261): an
     /// instance with an output in the clock network (a clock gate, a clock buffer) is never a
     /// critical VT swap, and a clock-network pin is not walked through.
+    /// Rule (`traverseFaninCone` capture cells, OpenROAD #12230): only an instance passing by its
+    /// outputs and failing at its checked inputs is a capture swap.
+    #[test]
+    fn a_register_failing_only_at_its_data_input_is_a_capture_swap() {
+        assert!(capture_vt_swap_applies(0.1, -0.2, 0.0));
+        assert!(!capture_vt_swap_applies(-0.1, -0.2, 0.0));
+        assert!(!capture_vt_swap_applies(0.1, 0.2, 0.0));
+        assert!(!capture_vt_swap_applies(0.1, f32::MAX, 0.0));
+    }
+
     #[test]
     fn a_clock_driver_is_no_critical_vt_swap() {
         const D: &str = r#"cell_rise (t) { values ("0.01, 0.01", "0.01, 0.01"); } rise_transition (t) { values ("0.01, 0.01", "0.01, 0.01"); }
