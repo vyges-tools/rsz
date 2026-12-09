@@ -38,6 +38,10 @@ pub struct Walk<'a, 'g> {
     pub master_pins: &'a std::collections::HashMap<String, Vec<String>>,
     /// `corner_`: the scene the net is repaired at (`ctx.graph` is its timer).
     pub corner: usize,
+    /// `net_clk_slew_limit_`: `clockSlewLimit(drvr_pin, corner)`, taken when the net's repair
+    /// starts. A repeater made on the net has no arrivals of its own, so its input's limit comes
+    /// from the driver's clocks (`bufferInputMaxSlew`). INF without a clock-scoped limit.
+    pub net_clk_slew_limit: f32,
 }
 
 /// `PreChecks`' best-case slew cache, kept across nets as the reference's member is: one per
@@ -345,6 +349,7 @@ impl Walk<'_, '_> {
         st.inserted += 1;
         let cell = if resize { self.resize_to_target_slew(&r, buffer_cell, load_cap_hint, st, trace)? } else { buffer_cell.to_string() };
         let (input, repeater_cap, repeater_fanout, repeater_max_slew) = repeater_values(self.sizing.libs, &cell, self.ctx.limits, self.corner).expect("a repeater is a liberty buffer");
+        let repeater_max_slew = buffer_input_max_slew(repeater_max_slew, self.net_clk_slew_limit);
         let (lx, ly) = st.design.inst_location(&r.inst);
         crate::tpush!(trace, "repd|{}|{}|{cell}|{lx}|{ly}|{}|{}|{}", r.inst, r.out_net, g(f64::from(repeater_cap)), g(f64::from(repeater_fanout)), g(f64::from(repeater_max_slew)));
         *load_pins = vec![format!("{}/{input}", r.inst)];
@@ -473,6 +478,12 @@ pub fn repeater_values(libs: &crate::preamble::Libs, cell: &str, limits: &timing
     Some((input.name.clone(), cap, fanout, max_slew))
 }
 
+/// `RepairDesign::bufferInputMaxSlew`: the buffer input's own limit (`maxInputSlew(port, corner)`)
+/// or the net's clock limit, the smaller.
+pub fn buffer_input_max_slew(port_limit: f32, net_clk_slew_limit: f32) -> f32 {
+    port_limit.min(net_clk_slew_limit)
+}
+
 /// `Resizer::bufferSlew(cell, load_cap, tgt_slew_corner, max)`: over the arcs into the output,
 /// each at its input transition's target slew and the lumped load, the larger slew per output
 /// transition (from −INF); then the larger of rise and fall.
@@ -576,6 +587,15 @@ fn slew_split_length(a: f64, b: f64, c: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream rule (`RepairDesign::bufferInputMaxSlew`, `repairNet(bnet, drvr_pin, …)` setting
+    /// `net_clk_slew_limit_ = clockSlewLimit(drvr_pin)`): a repeater's input limit is its port's,
+    /// or the net driver's clock limit when tighter.
+    #[test]
+    fn a_repeater_input_takes_the_net_drivers_clock_limit() {
+        assert_eq!(buffer_input_max_slew(0.3e-9, 0.1e-9), 0.1e-9);
+        assert_eq!(buffer_input_max_slew(0.3e-9, timing::INF), 0.3e-9);
+    }
     use crate::preamble::Libs;
     use vyges_sta::liberty::Library;
     use vyges_sta::liberty_parse::parse as lparse;

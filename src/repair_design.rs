@@ -217,6 +217,9 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
     if args.pre_placement {
         return Err(Stop::refused("RSZ-ABSENT", "the early sizing round (-pre_placement / -buffer_gain) is not modelled".into()));
     }
+    // `checkSlewsPreamble` with a clock-scoped slew limit, then `findAllArrivals`: the pins' clock
+    // domains, from this one search (nothing searches again during the repair).
+    let pin_clocks = clock_domains_at_start(inputs, args, &graphs[0])?;
     // The forward pass: each load in order, each scene in order — a load over its limit in any
     // scene annotated in every scene of the mode at the smallest limit, kept, by pin name, for
     // the whole repair (`annotations_to_clean_up` is cleared only after it); its drivers remember
@@ -224,7 +227,7 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
     let loads = timing::ordered_load_pin_vertices(&graphs[0], &level);
     let items: Vec<Vec<(usize, usize, f32)>> = {
         let sc = timing::Scenes::new(&graphs);
-        (0..graphs.len()).map(|k| loads.iter().filter_map(|&v| timing::load_limit(&sc, k, v, &inputs.limits).map(|(vk, l)| (vk, v, l))).collect()).collect()
+        (0..graphs.len()).map(|k| loads.iter().filter_map(|&v| timing::load_limit(&sc, k, v, &inputs.limits, pin_clocks.as_ref()).map(|(vk, l)| (vk, v, l))).collect()).collect()
     };
     // The incremental timer from here: the design timed once, unannotated (`findAllArrivals`), then
     // the annotations re-timed from; every edit from the repair's start on is recorded for it.
@@ -310,6 +313,7 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
         timer,
         edit_log: EditLog { hold_values: hold && !design.route_slacks_possible() && std::env::var_os("VYGES_RSZ_TIMER_MAPS").is_none(), ..Default::default() },
         max_slacks: HashMap::new(),
+        pin_clocks,
     };
     trace.ran(&["drv"]);
     crate::stage("rd:timer_export");
@@ -421,6 +425,18 @@ fn repair_design_held(inputs: &Inputs<'_>, design: &mut dyn Design, args: &Args,
 /// A diagnostic (`VYGES_RSZ_PROBE_DRVR=pin[,pin...]:path`): the slews (max, rise/fall, per scene)
 /// on every pin of each listed pin's instance, appended to `path` — for one driver when it is
 /// checked (`check`), or for every listed instance (`start`, once the driver loop's graphs exist).
+/// The pins' clock domains as `repairDesign`'s `findAllArrivals` leaves them, when a clock-scoped
+/// slew limit is set (`haveClkSlewLimits`); `None` otherwise (no clock limit binds anything).
+fn clock_domains_at_start(inputs: &Inputs<'_>, args: &Args, g: &Graph<'_>) -> Result<Option<timing::PinClockDomains>, Stop> {
+    if inputs.limits.clock_slew_limits.is_empty() {
+        return Ok(None);
+    }
+    let sdc = args.search_sdc.as_ref().ok_or_else(|| Stop::refused("RSZ-ABSENT", "a clock-scoped slew limit without search constraints".to_string()))?;
+    let mut search = vyges_sta::search::Search::in_graph_order(g, sdc);
+    search.find_arrivals().map_err(|e| Stop::refused("RSZ-TIMER", e))?;
+    Ok(Some(timing::PinClockDomains::from_search(g, &search)))
+}
+
 fn probe_pins(gs: &[Graph<'_>], driver: Option<&str>, tag: &str) {
     use std::io::Write;
     let Some((pins, path)) = std::env::var("VYGES_RSZ_PROBE_DRVR").ok().and_then(|s| s.rsplit_once(':').map(|(a, b)| (a.to_string(), b.to_string()))) else {
@@ -600,6 +616,7 @@ pub fn repair_clk_nets_then(inputs: &Inputs<'_>, design: &mut dyn Design, clk_bu
         timer: None,
         edit_log: EditLog::default(),
         max_slacks: HashMap::new(),
+        pin_clocks: None,
     };
     let mut outcome = Outcome::default();
     // 🔑 `sta_->findDelays()` once, then `repairNet`'s `findDelays(drvr)` per clock driver, on the
@@ -792,6 +809,10 @@ struct NetCtx<'a, 'b> {
     edit_log: EditLog<'a>,
     /// `tryRerouteNet`'s driver max slacks, by pin, from the last full search ([`driver_max_slack`]).
     max_slacks: HashMap<String, f32>,
+    /// The pins' clock domains from the repair's one search, when a clock-scoped slew limit is set
+    /// (`haveClkSlewLimits`): `maxInputSlew(pin)`, `checkSlew` / `checkLoadSlews` with clocks,
+    /// `repairDriverSlew`'s and the repeaters' clock limits read them.
+    pin_clocks: Option<timing::PinClockDomains>,
 }
 
 /// The `repairNet` switches a caller holds for a whole run.
@@ -1423,7 +1444,7 @@ fn make_fanout_repeater<'g>(repeater_loads: &mut Vec<String>, repeater_inputs: &
     };
     // `corner_` is the command scene here (set just before makeRegionRepeaters). An unresized
     // repeater (`resize` false) reads nothing off the graph: the outer graphs stand in.
-    let bctx = buffered_net::Ctx { graph: &graphs[0], libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[0], search: None };
+    let bctx = buffered_net::Ctx { graph: &graphs[0], libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[0], search: None, pin_clocks: ctx.pin_clocks.as_ref() };
     let walk = Walk {
         ctx: &bctx,
         sizing: ctx.sizing,
@@ -1438,6 +1459,8 @@ fn make_fanout_repeater<'g>(repeater_loads: &mut Vec<String>, repeater_inputs: &
         sdc: &inputs.sdc,
         master_pins: &inputs.master_pins,
         corner: 0,
+        // `makeFanoutRepeater` ignores the repeater's max slew (the member is the last net's)
+        net_clk_slew_limit: timing::INF,
     };
     let mut loads = repeater_loads.clone();
     let mut st = State { design, pre: std::mem::take(&mut ctx.pre), inserted: 0, last: None };
@@ -1648,7 +1671,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
     if checks.slew {
     // First the driver's slew: resize the driver, and if that does not fix it, derive the load
     // cap that would, which then caps the buffered net.
-    let (mut slew1, mut max_slew1, mut slack1, mut corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin);
+    let (mut slew1, mut max_slew1, mut slack1, mut corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, ctx.pin_clocks.as_ref());
     probe_pins(gs!(), Some(&name), "check");
     crate::tpush!(trace, "dslew|{}|{}|{}", g9(f64::from(slew1.unwrap_or(0.0))), g9(f64::from(max_slew1)), g9(f64::from(slack1)));
     trace.ran(&["rds", "rdsc", "rdsel", "dresize", "dslew2", "slewcap", "slc0", "slc"]);
@@ -1664,7 +1687,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
             outcome.rerouted += 1;
             ensure_driver_net!();
             retime_driver!("the rerouted driver");
-            (slew1, max_slew1, slack1, corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin);
+            (slew1, max_slew1, slack1, corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, ctx.pin_clocks.as_ref());
             crate::tpush!(trace, "dslewr|{}|{}|{}", g9(f64::from(slew1.unwrap_or(0.0))), g9(f64::from(max_slew1)), g9(f64::from(slack1)));
         }
         // Still violating: the driver resized, and if that does not fix it, the load cap that
@@ -1677,7 +1700,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
                 crate::tpush!(trace, "dresize|{cell}");
                 ensure_driver_net!();
                 retime_driver!("the resized driver");
-                (slew1, max_slew1, slack1, corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin);
+                (slew1, max_slew1, slack1, corner1) = timing::repair_check_slew(&timing::Scenes::new(gs!()), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, ctx.pin_clocks.as_ref());
                 crate::tpush!(trace, "dslew2|{}|{}|{}", g9(f64::from(slew1.unwrap_or(0.0))), g9(f64::from(max_slew1)), g9(f64::from(slack1)));
             }
             // Still violating: the max cap that removes it, from the driver's (resized) LINK port, its
@@ -1699,8 +1722,11 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
     // Then the load slews (not a tristate driver: those are refused upstream). checkLoadSlews
     // writes the slew only when a load sets it; otherwise the driver check's stays.
     let sc = timing::Scenes::new(gs!());
-    // No clock-scoped limit reaches repair_design (refused at read): no clocks to look up.
-    let ls = timing::check_load_slews(&sc, design.net_info(), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, None);
+    // `check_clks` (`haveClkSlewLimits`): each load's clock-scoped data-path limit too.
+    let ls = {
+        let clk_limit = ctx.pin_clocks.as_ref().map(|pc| pc.check_clks(&inputs.limits, &sc));
+        timing::check_load_slews_with(&sc, design.net_info(), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, clk_limit.as_deref())
+    };
     let viol_scene = corner_w_load_slew_viol;
     let annotated = viol_scene.is_some();
     let shown_slew = ls.slew.or(slew1).unwrap_or(0.0);
@@ -1781,7 +1807,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
         // RepairDesign::repairNet(bnet, drvr_pin, max_cap, max_length, corner).
         trace.ran(&["w", "wsplit", "wquad", "wbuf", "wexit", "j", "jexit", "l", "wpost", "rep", "rtsd", "rts", "repd"]);
         repaired_net = true;
-        let bctx = buffered_net::Ctx { graph: g, libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[corner], search: None };
+        let bctx = buffered_net::Ctx { graph: g, libs: inputs.libs, sdc: &inputs.sdc, limits: &inputs.limits, dbu: inputs.dbu, rc: inputs.wire_rc[corner], search: None, pin_clocks: ctx.pin_clocks.as_ref() };
         let walk = Walk {
             ctx: &bctx,
             sizing: ctx.sizing,
@@ -1796,6 +1822,7 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
             sdc: &inputs.sdc,
             master_pins: &inputs.master_pins,
             corner,
+            net_clk_slew_limit: bctx.load_clock_slew_limit(dk),
         };
         let mut st = State { design, pre: std::mem::take(&mut ctx.pre), inserted: 0, last: None };
         let r = walk.repair_net(&mut bn, root, 0, &mut st, trace);
@@ -2029,6 +2056,7 @@ fn repair_driver_slew(design: &dyn Design, graphs: &[Graph<'_>], corner: usize, 
         dont_touch: design.net_info().dont_touch_insts.contains(&inst),
         fixed: design.net_info().fixed_insts.contains(&inst),
         logic_std_cell: ctx.inputs.masters.get(cell).is_some_and(|m| m.logic_std),
+        clk_limit: ctx.pin_clocks.as_ref().map_or(timing::INF, |pc| pc.clock_slew_limit_both(&ctx.inputs.limits, &g.vname(dk), g.ideal_clock.contains(&dk))),
     };
     // the graph's clock pins, kept by every edit (`edit_graphs`), not walked again: a walk per
     // call was O(design) (`findClkPins`' set is likewise kept by the reference's clock network)
@@ -2045,7 +2073,7 @@ fn make_buffered_net(design: &dyn Design, g: &Graph<'_>, drvr: usize, net: &str,
     let shape = design.net_shape(net, &g.vname(drvr));
     match (builder_of(shape.as_ref()), shape) {
         (Builder::Groute, Some(buffered_net::NetShape::Groute(route))) => {
-            let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None };
+            let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None, pin_clocks: ctx.pin_clocks.as_ref() };
             buffered_net::make_buffered_net_groute(&bctx, &route)
         }
         (Builder::Steiner, Some(buffered_net::NetShape::Steiner(tree))) => Ok(steiner_buffered_net(&tree, g, drvr, corner, ctx, trace)),
@@ -2084,7 +2112,7 @@ fn steiner_buffered_net(tree: &buffered_net::Tree, g: &Graph<'_>, drvr: usize, c
     if !trace.off {
     buffered_net::trace_steiner(tree, &g.vname(drvr), &mut trace.lines);
     }
-    let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None };
+    let bctx = buffered_net::Ctx { graph: g, libs: ctx.inputs.libs, sdc: &ctx.inputs.sdc, limits: &ctx.inputs.limits, dbu: ctx.inputs.dbu, rc: ctx.inputs.wire_rc[corner], search: None, pin_clocks: ctx.pin_clocks.as_ref() };
     buffered_net::make_buffered_net_steiner(&bctx, tree)
 }
 

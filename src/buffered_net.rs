@@ -128,12 +128,21 @@ pub struct Ctx<'a, 'g> {
     /// (`Resizer::maxInputSlew(pin)` takes `clockSlewLimit(pin)` too). `None` where no such limit
     /// can be set (the command refuses one).
     pub search: Option<&'a vyges_sta::search::Search<'a, 'g>>,
+    /// Without a live search: the pins' clock domains as the repair's one search found them
+    /// (repair_design: [`timing::PinClockDomains`]).
+    pub pin_clocks: Option<&'a timing::PinClockDomains>,
 }
 
 impl Ctx<'_, '_> {
-    /// `Resizer::clockSlewLimit(pin, scene)` of load `pin`: INF without a search or a clock limit.
-    fn load_clock_slew_limit(&self, pin: usize) -> f32 {
-        self.search.map_or(INF, |s| timing::clock_slew_limit_both(self.limits, s, pin, self.graph.ideal_clock.contains(&pin)))
+    /// `Resizer::clockSlewLimit(pin, scene)` of `pin`: INF without a search, a snapshot or a clock
+    /// limit.
+    pub(crate) fn load_clock_slew_limit(&self, pin: usize) -> f32 {
+        let ideal = self.graph.ideal_clock.contains(&pin);
+        match (self.search, self.pin_clocks) {
+            (Some(s), _) => timing::clock_slew_limit_both(self.limits, s, pin, ideal),
+            (None, Some(pc)) => pc.clock_slew_limit_both(self.limits, &self.graph.vname(pin), ideal),
+            (None, None) => INF,
+        }
     }
 }
 
@@ -543,7 +552,7 @@ mod tests {
         limits.clock_slew_limits.insert("c".into(), [[Some(0.3e-9), Some(0.3e-9)], [Some(0.25e-9), Some(0.2e-9)]]);
         let rc = WireRc { h_res: 0.0, v_res: 0.0, h_cap: 0.0, v_cap: 0.0 };
         let max_load_slew = |search: Option<&vyges_sta::search::Search<'_, '_>>, pin: usize| {
-            let ctx = Ctx { graph: &g, libs: &libs, sdc: &env, limits: &limits, dbu: 1000, rc, search };
+            let ctx = Ctx { graph: &g, libs: &libs, sdc: &env, limits: &limits, dbu: 1000, rc, search, pin_clocks: None };
             let mut bn = BufferedNet { nodes: Vec::new(), layers: None };
             let n = bn.load(&ctx, (0, 0), pin);
             bn.nodes[n].max_load_slew

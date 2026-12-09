@@ -1232,7 +1232,7 @@ fn probe_rebuffer(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &
         return RebufProbe::Skip;
     }
     let net_name = &g.netlist.nets[net].name;
-    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: ss.first() };
+    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search: ss.first(), pin_clocks: None };
     let Some((bn, root)) = design.net_shape(net_name, &g.vname(drvr)).and_then(|shape| crate::buffered_net::make_buffered_net(&bctx, &shape).ok().flatten()) else {
         return RebufProbe::Warn(format!("[WARNING RSZ-0075] makeBufferedNet failed for driver {}", g.vname(drvr)));
     };
@@ -1346,7 +1346,7 @@ fn vertex_at(g: &Graph<'_>, pin: &str, driver: bool) -> Option<usize> {
 fn import_buffer_tree<'a, 'g>(ctx: &'a Ctx<'_>, g: &'a Graph<'g>, search: Option<&'a Search<'a, 'g>>, design: &dyn Design, removable: &dyn Fn(&str, &str, &str) -> bool, drvr: usize, nodes: &mut Vec<rebuffer::Node>, failed: &mut Option<String>) -> Option<usize> {
     let net = g.vertex_net[drvr]?;
     let net_name = &g.netlist.nets[net].name;
-    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search };
+    let bctx = crate::buffered_net::Ctx { graph: g, libs: ctx.libs, sdc: ctx.env, limits: ctx.limits, dbu: ctx.dbu, rc: ctx.wire_rc, search, pin_clocks: None };
     let (bn, root) = design.net_shape(net_name, &g.vname(drvr)).and_then(|shape| crate::buffered_net::make_buffered_net(&bctx, &shape).ok().flatten())?;
     let base = nodes.len();
     for n in &bn.nodes {

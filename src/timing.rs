@@ -60,14 +60,65 @@ pub fn clock_slew_limit(limits: &Limits, s: &vyges_sta::search::Search<'_, '_>, 
     if limits.clock_slew_limits.is_empty() {
         return INF;
     }
+    clock_slew_limit_over(limits, clock_domains(s, v).into_iter().filter_map(|c| s.sdc.clocks.get(c).map(|clk| clk.name.as_str())), ideal_clock, rf)
+}
+
+/// [`clock_slew_limit`] over the named clock domains.
+fn clock_slew_limit_over<'c>(limits: &Limits, clocks: impl Iterator<Item = &'c str>, ideal_clock: bool, rf: usize) -> f32 {
     let clk_data = if ideal_clock { CLK_PATH } else { DATA_PATH };
     let mut limit = INF;
-    for c in clock_domains(s, v) {
-        if let Some(l) = s.sdc.clocks.get(c).and_then(|clk| limits.clock_slew_limits.get(&clk.name)).and_then(|l| l[clk_data][rf]) {
+    for name in clocks {
+        if let Some(l) = limits.clock_slew_limits.get(name).and_then(|l| l[clk_data][rf]) {
             limit = limit.min(l);
         }
     }
     limit
+}
+
+/// `Search::clockDomains` of every pin, by name, as ONE search found them. `repairDesign` finds
+/// all arrivals once at its start (`checkSlewsPreamble`, `findAllArrivals`) and only finds delays
+/// after: a pin keeps the domains it had then, and a pin made since (a repeater's) has none —
+/// which is why the reference takes a repeater's limit from its net's driver (`net_clk_slew_limit_`).
+#[derive(Debug, Default, Clone)]
+pub struct PinClockDomains {
+    by_pin: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl PinClockDomains {
+    /// Every vertex of `g` with a domain in `s` (a search of `g`).
+    pub fn from_search(g: &Graph<'_>, s: &vyges_sta::search::Search<'_, '_>) -> PinClockDomains {
+        let mut by_pin = std::collections::HashMap::new();
+        for v in 0..g.vertices.len() {
+            let names: Vec<String> = clock_domains(s, v).into_iter().filter_map(|c| s.sdc.clocks.get(c).map(|clk| clk.name.clone())).collect();
+            if !names.is_empty() {
+                by_pin.entry(g.vname(v)).or_insert_with(Vec::new).extend(names);
+            }
+        }
+        for names in by_pin.values_mut() {
+            names.sort();
+            names.dedup();
+        }
+        PinClockDomains { by_pin }
+    }
+
+    /// `Resizer::clockSlewLimit(pin, scene, rf)` of `pin` from the snapshot.
+    pub fn clock_slew_limit(&self, limits: &Limits, pin: &str, ideal_clock: bool, rf: usize) -> f32 {
+        if limits.clock_slew_limits.is_empty() {
+            return INF;
+        }
+        clock_slew_limit_over(limits, self.by_pin.get(pin).into_iter().flatten().map(String::as_str), ideal_clock, rf)
+    }
+
+    /// `Resizer::clockSlewLimit(pin, scene)`: the smaller over both edges.
+    pub fn clock_slew_limit_both(&self, limits: &Limits, pin: &str, ideal_clock: bool) -> f32 {
+        self.clock_slew_limit(limits, pin, ideal_clock, RISE).min(self.clock_slew_limit(limits, pin, ideal_clock, FALL))
+    }
+
+    /// The data-path limit of scene `k`'s vertex `vk` (`Sta::checkSlew` with clocks: an ideal clock
+    /// pin is not checked) as a [`check_slew_with`] callback.
+    pub fn check_clks<'s>(&'s self, limits: &'s Limits, sc: &'s Scenes<'_, '_>) -> Box<dyn Fn(usize, usize, usize) -> f32 + 's> {
+        Box::new(move |k, vk, rf| self.clock_slew_limit(limits, &sc.graphs[k].vname(vk), false, rf))
+    }
 }
 
 /// `Resizer::clockSlewLimit(pin, scene)`: [`clock_slew_limit`], the smaller over both edges.
@@ -284,11 +335,17 @@ pub struct Annotation {
 /// The forward pass's limit for scene 0's load `v` in scene `k`, as `Resizer::maxInputSlew(port,
 /// corner)` gives it: the LINK port must exist; the limit is the scene port's, the fallback default
 /// the link library's ([`max_input_slew_at`]). `(scene k's vertex, limit)`.
-pub fn load_limit(sc: &Scenes<'_, '_>, k: usize, v: usize, limits: &Limits) -> Option<(usize, f32)> {
+///
+/// `Resizer::maxInputSlew(pin, scene)` also takes the pin's clock-scoped limit when tighter
+/// (`clockSlewLimit`, from `pin_clocks`; the clock-path limit on an ideal clock pin).
+pub fn load_limit(sc: &Scenes<'_, '_>, k: usize, v: usize, limits: &Limits, pin_clocks: Option<&PinClockDomains>) -> Option<(usize, f32)> {
     let (link_lib, _) = port_of(sc.link(), v)?;
     let vk = sc.at(k, v);
-    let (scene_lib, p) = port_of(&sc.graphs[k], vk)?;
-    Some((vk, max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, limits)))
+    let g = &sc.graphs[k];
+    let (scene_lib, p) = port_of(g, vk)?;
+    let limit = max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, limits);
+    let clk = pin_clocks.map_or(INF, |pc| pc.clock_slew_limit_both(limits, &g.vname(vk), g.ideal_clock.contains(&vk)));
+    Some((vk, limit.min(clk)))
 }
 
 /// `RepairDesign::repairDesign`'s forward pass for one load at the b6cfa691 pin (OpenROAD #12535,
@@ -650,6 +707,13 @@ pub fn check_slew(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl 
 /// edge, the data-path limit of each of the pin's clock domains in that scene when tighter (an
 /// ideal clock pin is not checked, so its clock-path limit never applies here).
 pub fn check_slew_clks(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet, check_clks: Option<&[vyges_sta::search::Search<'_, '_>]>) -> Option<SlewCheck> {
+    let clk_limit = check_clks.map(|ss| move |k: usize, vk: usize, rf: usize| clock_slew_limit(limits, &ss[k], vk, false, rf));
+    check_slew_with(sc, v, limits, clocks, clk_limit.as_ref().map(|f| f as &dyn Fn(usize, usize, usize) -> f32))
+}
+
+/// [`check_slew_clks`] with the pins' clock limit given as `clk_limit(scene, scene vertex, rf)`
+/// (the data-path limit of the pin's domains in that scene).
+pub fn check_slew_with(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet, check_clks: Option<&dyn Fn(usize, usize, usize) -> f32>) -> Option<SlewCheck> {
     if clocks.has(v) {
         return None;
     }
@@ -659,8 +723,8 @@ pub fn check_slew_clks(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &
         let vk = sc.at(k, v);
         for rf in [RISE, FALL] {
             let (mut limit, mut exists) = pin_slew_limit(g, vk, limits);
-            if let Some(ss) = check_clks {
-                let limit1 = clock_slew_limit(limits, &ss[k], vk, false, rf);
+            if let Some(clk_limit) = check_clks {
+                let limit1 = clk_limit(k, vk, rf);
                 if limit1 < INF && (!exists || limit > limit1) {
                     (limit, exists) = (limit1, true);
                 }
@@ -690,9 +754,13 @@ fn margined(limit: f32, margin: f64) -> f32 {
 /// `RepairDesign::checkSlew(drvr)`: the timer's check, its limit margined, `slack = limit −
 /// slew`. With no limit: limit and slack INF and the slew NOT written — the caller's
 /// uninitialized local, which this build reads as 0, so it is `None` here.
-pub fn repair_check_slew(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64) -> (Option<f32>, f32, f32, Option<usize>) {
+///
+/// `check_clks` (`haveClkSlewLimits`): the pin's clock-scoped data-path limit, from `pin_clocks`,
+/// when tighter (`Sta::checkSlew` with clocks).
+pub fn repair_check_slew(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64, pin_clocks: Option<&PinClockDomains>) -> (Option<f32>, f32, f32, Option<usize>) {
     let (mut slew, mut limit, mut slack, mut scene) = (None, INF, INF, None);
-    if let Some(c) = check_slew(sc, v, limits, clocks) {
+    let clk_limit = pin_clocks.map(|pc| pc.check_clks(limits, sc));
+    if let Some(c) = check_slew_with(sc, v, limits, clocks, clk_limit.as_deref()) {
         let limit1 = margined(c.limit, slew_margin);
         let slack1 = limit1 - c.slew;
         if slack1 < slack {
@@ -720,13 +788,19 @@ pub struct LoadSlews {
 /// a liberty port whose library has a `default_max_transition`, that default becomes the
 /// running limit — and nothing else (the reference computes a slew there and drops it).
 pub fn check_load_slews(sc: &Scenes<'_, '_>, info: &NetInfo, drvr: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64, check_clks: Option<&[vyges_sta::search::Search<'_, '_>]>) -> LoadSlews {
+    let clk_limit = check_clks.map(|ss| move |k: usize, vk: usize, rf: usize| clock_slew_limit(limits, &ss[k], vk, false, rf));
+    check_load_slews_with(sc, info, drvr, limits, clocks, slew_margin, clk_limit.as_ref().map(|f| f as &dyn Fn(usize, usize, usize) -> f32))
+}
+
+/// [`check_load_slews`] with the loads' clock limit given as `clk_limit(scene, scene vertex, rf)`.
+pub fn check_load_slews_with(sc: &Scenes<'_, '_>, info: &NetInfo, drvr: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64, check_clks: Option<&dyn Fn(usize, usize, usize) -> f32>) -> LoadSlews {
     let g = sc.link();
     let mut out = LoadSlews { slew: None, limit: INF, slack: INF, scene: None };
     for p in connected_pins(g, info, drvr) {
         if p == drvr {
             continue;
         }
-        match check_slew_clks(sc, p, limits, clocks, check_clks) {
+        match check_slew_with(sc, p, limits, clocks, check_clks) {
             None => {
                 if let Some((lib, _)) = port_of(g, p) {
                     if let Some(default) = lib.default_max_transition {
@@ -1152,5 +1226,41 @@ mod tests {
         assert_eq!(check_slew(&sc, d2, &limits, &g.ideal_clock).unwrap().limit, 1e-9);
         let ck2 = fx::vertex(g, "f2/CLK", false);
         assert!(check_slew_clks(&sc, ck2, &limits, &g.ideal_clock, Some(&ss)).is_none(), "an ideal clock pin is not checked");
+    }
+
+    /// Rules (`RepairDesign::repairDesign`: `checkSlewsPreamble` and `findAllArrivals` once at its
+    /// start, then delays only; `Resizer::clockSlewLimit` reads `Search::clockDomains`): the
+    /// snapshot answers each pin as the live search does — the clock-path limit on an ideal
+    /// clock pin, the data-path limit elsewhere — and a pin made after the search (a repeater's)
+    /// has no domain, hence no clock limit. `checkSlew` with clocks (`repair_check_slew`) and
+    /// `maxInputSlew(pin)` (the forward pass's `load_limit`) take it when tighter.
+    #[test]
+    fn repair_design_reads_the_clock_domains_its_start_found() {
+        use crate::timed_fixture as fx;
+        let libs = vec![fx::library()];
+        let (netlist, sdc) = (fx::netlist(), fx::sdc());
+        let gs = [fx::graph(&libs, &netlist, &sdc)];
+        let s = fx::search(&gs[0], &sdc);
+        let g = &gs[0];
+        let mut limits = Limits { design_max_transition: Some(1e-9), ..Default::default() };
+        limits.clock_slew_limits.insert("c".into(), [[Some(0.01e-9), Some(0.01e-9)], [Some(0.2e-9), Some(0.2e-9)]]);
+        let pc = PinClockDomains::from_search(g, &s);
+        for v in 0..g.vertices.len() {
+            let ideal = g.ideal_clock.contains(&v);
+            assert_eq!(pc.clock_slew_limit_both(&limits, &g.vname(v), ideal), clock_slew_limit_both(&limits, &s, v, ideal), "{}", g.vname(v));
+        }
+        let ck2 = fx::vertex(g, "f2/CLK", false);
+        assert_eq!(pc.clock_slew_limit_both(&limits, "f2/CLK", g.ideal_clock.contains(&ck2)), 0.01e-9);
+        assert_eq!(pc.clock_slew_limit_both(&limits, "rebuffer9/A", false), INF);
+        let sc = Scenes::new(&gs);
+        let d2 = fx::vertex(g, "f2/D", false);
+        let (_, limit, _, _) = repair_check_slew(&sc, d2, &limits, &g.ideal_clock, 0.0, Some(&pc));
+        assert_eq!(limit, 0.2e-9);
+        let (_, limit, _, _) = repair_check_slew(&sc, d2, &limits, &g.ideal_clock, 0.0, None);
+        assert_eq!(limit, 1e-9);
+        let without = load_limit(&sc, 0, d2, &limits, None).expect("a liberty load").1;
+        let with = load_limit(&sc, 0, d2, &limits, Some(&pc)).expect("a liberty load").1;
+        assert_eq!(with, without.min(0.2e-9));
+        assert!(with < without, "the fixture's port limit is looser than the clock's");
     }
 }

@@ -23,6 +23,20 @@ pub struct Driver<'a> {
     /// Placed FIRM / LOCKED / COVER: it keeps its master (buffering repairs the net).
     pub fixed: bool,
     pub logic_std_cell: bool,
+    /// `Resizer::clockSlewLimit(drvr_pin, corner)`: INF without a clock-scoped limit.
+    pub clk_limit: f32,
+}
+
+/// A size candidate's slew limit in `repairDriverSlew`: its port's (`findSlewLimit`, design and
+/// Liberty limits only), unless the driver pin's clock-scoped limit is tighter than that — or there
+/// is no port limit at all — when the clock limit binds every size alike.
+pub fn candidate_slew_limit(port_limit: (f32, bool), clk_limit: f32) -> (f32, bool) {
+    let (limit, exists) = port_limit;
+    if clk_limit < (if exists { limit } else { timing::INF }) {
+        (clk_limit, true)
+    } else {
+        (limit, exists)
+    }
 }
 
 /// `RepairDesign::checkDriverArcSlew(corner, inst, arc, load_cap, limit, violation)`: the arc's
@@ -122,10 +136,13 @@ pub fn repair_driver_slew(g: &Graph<'_>, corner: usize, d: &Driver<'_>, load_cap
         let lib = sizing.libs.scene_library(corner, size_cell).expect("its library");
         let mut violation = 0.0f32;
         let port = sizing.libs.scene_cell(corner, size_cell).and_then(|sc| sc.port(d.port));
-        let (limit, limit_exists) = match port {
-            Some(p) => timing::find_slew_limit(lib, p.direction, p.max_transition, limits),
-            None => (0.0, false),
-        };
+        let (limit, limit_exists) = candidate_slew_limit(
+            match port {
+                Some(p) => timing::find_slew_limit(lib, p.direction, p.max_transition, limits),
+                None => (0.0, false),
+            },
+            d.clk_limit,
+        );
         if limit_exists {
             let limit_w_margin = (f64::from(limit) * (1.0 - slew_margin / 100.0)) as f32;
             // The arcs to the driver's port; not checks, not tristate enable/disable, not
@@ -210,6 +227,18 @@ fn g17(x: f64) -> String {
 mod tests {
     use super::*;
     use vyges_sta::liberty::Library;
+
+    /// Upstream rule (`RepairDesign::repairDriverSlew`, OpenROAD #12554 era): `findSlewLimit` sees
+    /// only design and Liberty limits; a clock `-data_path` / `-clock_path` limit on the driver
+    /// binds every size the same way when tighter than the port's, or when the port has none.
+    #[test]
+    fn a_tighter_clock_slew_limit_binds_every_size() {
+        assert_eq!(candidate_slew_limit((100.0, true), 40.0), (40.0, true));
+        assert_eq!(candidate_slew_limit((30.0, true), 40.0), (30.0, true));
+        assert_eq!(candidate_slew_limit((0.0, false), 40.0), (40.0, true));
+        assert_eq!(candidate_slew_limit((0.0, false), timing::INF), (0.0, false));
+        assert_eq!(candidate_slew_limit((100.0, true), timing::INF), (100.0, true));
+    }
     use vyges_sta::liberty_parse::parse as lparse;
 
     fn cell(r: f32) -> Library {
