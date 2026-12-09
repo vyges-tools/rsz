@@ -54,6 +54,12 @@ fn step_toward(from: (i32, i32), to: (i32, i32), distance: i32) -> (i32, i32) {
     (from.0 + dx, from.1 + dy)
 }
 
+/// The evenly spaced chains offered after stepping placed `stepped` buffers: the same count and
+/// one more, in that order (OpenROAD #12460).
+fn even_chain_counts(stepped: i32) -> [i32; 2] {
+    [stepped, stepped + 1]
+}
+
 /// `evenlySpacedChain`'s buffer distances from the load end: `i * length / (count + fraction)`
 /// for i in 1..=count (the int + float sum in float, the quotient in double, truncated).
 fn even_chain_distances(start: (i32, i32), target: (i32, i32), count: i32, upstream_fraction: f32) -> Vec<i32> {
@@ -1252,7 +1258,7 @@ impl Rebuf<'_> {
                     // spaced are offered too, the upstream stage a fraction of the others
                     // (OpenROAD #12460, 812759d9b2).
                     if stepped_count > 0 {
-                        for count in [stepped_count, stepped_count + 1] {
+                        for count in even_chain_counts(stepped_count) {
                             for fraction in UPSTREAM_STAGE_FRACTIONS {
                                 if let Some(even) = self.evenly_spaced_chain(h, target, layer, size, count, fraction) {
                                     self.add_chain(&mut wired, even, target, layer, strong);
@@ -2381,6 +2387,7 @@ mod tests {
         assert_eq!(step_toward((100, 100), (-200, 100), 50), (50, 100));
         assert_eq!(step_toward((0, 0), (10, 10), 50), (10, 10));
         assert_eq!(UPSTREAM_STAGE_FRACTIONS, [1.0, 0.5, 0.25]);
+        assert_eq!(even_chain_counts(3), [3, 4]);
     }
 
     /// Rule (`Rebuffer::relaxation_factor_`, OpenROAD #12526 at the b6cfa691 pin): area recovery
