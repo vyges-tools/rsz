@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use vyges_sta::graph::{EdgeKind, Graph, NetParasitics};
-use vyges_sta::liberty::{ArcSet, Cell, Model, Role};
+use vyges_sta::liberty::{ArcSet, Cell, Direction, Model, Role};
 use vyges_sta::search::{CheckEnd, Path, Search};
 use vyges_sta::table::{AxisVar, Table};
 
@@ -120,9 +120,106 @@ pub struct Timer<'a, 's, 'g> {
     pub master_pins: &'a HashMap<String, Vec<String>>,
 }
 
-/// `isFlipFlop`: a cell with sequentials, every one a register.
+/// `RegisterOutputReject`: why an output of a cell is not an edge-triggered register output
+/// (`None` when it is). Decided from the cell's timing arcs, not its statetables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutputReject {
+    None,
+    NoCellOrOutput,
+    ClockGate,
+    LatchGroup,
+    LatchArc,
+    TransparentDataArc,
+    NoClkToQ,
+}
+
+impl RegisterOutputReject {
+    /// `registerOutputRejectName`: the label the debug output prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            RegisterOutputReject::None => "none",
+            RegisterOutputReject::NoCellOrOutput => "no_cell_or_output",
+            RegisterOutputReject::ClockGate => "clock_gate",
+            RegisterOutputReject::LatchGroup => "latch_group",
+            RegisterOutputReject::LatchArc => "latch_arc",
+            RegisterOutputReject::TransparentDataArc => "transparent_data_arc",
+            RegisterOutputReject::NoClkToQ => "no_clk_to_q",
+        }
+    }
+}
+
+/// `TimingRole::genericRole` of the roles read with arcs: a latch enable-to-output arc is a
+/// clock-to-output arc, recovery and removal are setup and hold; the others are their own.
+fn generic_role(role: Role) -> Role {
+    match role {
+        Role::LatchEnToQ => Role::RegClkToQ,
+        Role::Recovery => Role::Setup,
+        Role::Removal => Role::Hold,
+        r => r,
+    }
+}
+
+/// `registerOutputRejectReason(cell, output)`: a clock gate, or a cell with a latch group, has no
+/// register output. Otherwise the arcs into the output decide: a latch arc rejects it, an arc
+/// from an input that a setup or hold check constrains (other than a check or a preset/clear arc)
+/// makes it transparent, and without a clock-to-output arc it is no register output. The roles
+/// are compared after their generic mapping, under which a latch enable arc counts as
+/// clock-to-output.
+pub fn register_output_reject_reason(cell: Option<&Cell>, output: Option<&str>) -> RegisterOutputReject {
+    let (Some(cell), Some(output)) = (cell, output) else { return RegisterOutputReject::NoCellOrOutput };
+    if cell.is_clock_gate {
+        return RegisterOutputReject::ClockGate;
+    }
+    if cell.sequentials.iter().any(|(_, is_register, _)| !is_register) {
+        return RegisterOutputReject::LatchGroup;
+    }
+    // The constrained data inputs: the ports a setup or hold check (exactly, not recovery or
+    // removal) lands on.
+    let data_ports: BTreeSet<&str> = cell.arc_sets.iter().filter(|s| matches!(s.role, Role::Setup | Role::Hold)).map(|s| s.to.as_str()).collect();
+    let mut has_clock_to_q = false;
+    for set in cell.arc_sets.iter().filter(|s| s.to == output) {
+        let role = generic_role(set.role);
+        if matches!(role, Role::LatchEnToQ | Role::LatchDtoQ) {
+            return RegisterOutputReject::LatchArc;
+        }
+        if role == Role::RegClkToQ {
+            has_clock_to_q = true;
+        } else if !role.is_timing_check() && role != Role::RegSetClr && data_ports.contains(set.from.as_str()) {
+            return RegisterOutputReject::TransparentDataArc;
+        }
+    }
+    if has_clock_to_q { RegisterOutputReject::None } else { RegisterOutputReject::NoClkToQ }
+}
+
+/// `isRegisterOutput`.
+pub fn is_register_output(cell: Option<&Cell>, output: Option<&str>) -> bool {
+    register_output_reject_reason(cell, output) == RegisterOutputReject::None
+}
+
+/// `SequentialTimingEstimator::isFlipFlop`: a cell that stores a bit (sequential groups or a
+/// statetable) whose output bits are each a register output or have no clock-to-output arc, with
+/// at least one register output. A statetable register therefore counts; a latch, a clock gate or
+/// a transparent output does not.
 pub fn is_flip_flop(cell: Option<&Cell>) -> bool {
-    cell.is_some_and(|c| !c.sequentials.is_empty() && c.sequentials.iter().all(|(_, is_register, _)| *is_register))
+    let Some(c) = cell else { return false };
+    if c.sequentials.is_empty() && !c.has_statetable {
+        return false;
+    }
+    let mut has_register_output = false;
+    for port in c.ports.iter().filter(|p| matches!(p.direction, Direction::Output | Direction::Tristate | Direction::Bidirect)) {
+        match register_output_reject_reason(Some(c), Some(&port.name)) {
+            RegisterOutputReject::None => has_register_output = true,
+            RegisterOutputReject::NoClkToQ => {}
+            _ => return false,
+        }
+    }
+    has_register_output
+}
+
+/// `SequentialTimingEstimator::isRegisterBank`: a flip-flop with more than one storage bit (the
+/// reference expands an `ff_bank` into one sequential per bit).
+pub fn is_register_bank(cell: Option<&Cell>) -> bool {
+    cell.is_some_and(|c| c.sequentials.len() > 1) && is_flip_flop(cell)
 }
 
 /// `matchingArc(reference, cell)`: over the cell's arc sets between the reference's ports, the
@@ -522,6 +619,95 @@ impl SequentialTimingEstimator {
 mod tests {
     use super::*;
     use vyges_sta::liberty::MAX;
+
+    /// A library of small registers, latches and a clock gate, each timing group with a scalar
+    /// table, for the register classification rules.
+    fn register_library() -> vyges_sta::liberty::Library {
+        let t = |kind: &str| format!("{kind} (scalar) {{ values (\"0.1\") ; }}");
+        let gate = format!("{} {} {} {}", t("cell_rise"), t("cell_fall"), t("rise_transition"), t("fall_transition"));
+        let check = format!("{} {}", t("rise_constraint"), t("fall_constraint"));
+        let edge = |from: &str| format!("timing () {{ related_pin : \"{from}\" ; timing_type : rising_edge ; {gate} }}");
+        let comb = |from: &str| format!("timing () {{ related_pin : \"{from}\" ; timing_sense : positive_unate ; {gate} }}");
+        let setup = |clk: &str| format!("timing () {{ related_pin : \"{clk}\" ; timing_type : setup_rising ; {check} }} timing () {{ related_pin : \"{clk}\" ; timing_type : hold_rising ; {check} }}");
+        let input = |p: &str, extra: &str| format!("pin ({p}) {{ direction : input ; capacitance : 0.001 ; {extra} }}");
+        let text = format!(
+            r#"library (l) {{ delay_model : table_lookup ; time_unit : "1ns" ; capacitive_load_unit (1, pf) ;
+            cell (FF) {{ ff (IQ, IQN) {{ clocked_on : "CK" ; next_state : "D" ; }} {ck} {d}
+              pin (Q) {{ direction : output ; function : "IQ" ; {e} }} }}
+            cell (STFF) {{ statetable ("CK D", "IQ") {{ table : "R L : - : L, R H : - : H, ~R - : - : N" ; }} {ck} {d}
+              pin (Q) {{ direction : output ; function : "IQ" ; {e} }} }}
+            cell (LAT) {{ latch (IQ, IQN) {{ enable : "G" ; data_in : "D" ; }} {g} {d2}
+              pin (Q) {{ direction : output ; function : "IQ" ; {eg} {cd} }} }}
+            cell (STLAT) {{ statetable ("G D", "IQ") {{ table : "H L : - : L, H H : - : H, L - : - : N" ; }} {g} {d2}
+              pin (Q) {{ direction : output ; function : "IQ" ; {eg} {cd} }} }}
+            cell (CG) {{ clock_gating_integrated_cell : latch_posedge ; statetable ("CK E", "IQ") {{ table : "L L : - : L, L H : - : H, H - : - : N" ; }}
+              pin (CK) {{ direction : input ; clock : true ; clock_gate_clock_pin : true ; capacitance : 0.001 ; }}
+              pin (E) {{ direction : input ; clock_gate_enable_pin : true ; capacitance : 0.001 ; {sck} }}
+              pin (GCK) {{ direction : output ; clock_gate_out_pin : true ; state_function : "CK * IQ" ; {e} }} }}
+            cell (FFR) {{ ff (IQ, IQN) {{ clocked_on : "CK" ; next_state : "D" ; clear : "!RN" ; }} {ck} {d}
+              pin (RN) {{ direction : input ; capacitance : 0.001 ; timing () {{ related_pin : "CK" ; timing_type : recovery_rising ; {chk} }} }}
+              pin (Q) {{ direction : output ; function : "IQ" ; {e} timing () {{ related_pin : "RN" ; timing_type : clear ; timing_sense : positive_unate ; {gate} }} }} }}
+            cell (MACRO) {{ {ck} {d} pin (Q) {{ direction : output ; {e} }} }}
+            cell (BUF) {{ pin (A) {{ direction : input ; capacitance : 0.001 ; }} pin (Z) {{ direction : output ; function : "A" ; {ca} }} }}
+            }}"#,
+            ck = input("CK", "clock : true ;"),
+            d = input("D", &setup("CK")),
+            d2 = input("D", &setup("G")),
+            g = input("G", ""),
+            sck = setup("CK"),
+            e = edge("CK"),
+            eg = edge("G"),
+            cd = comb("D"),
+            ca = comb("A"),
+            chk = check,
+            gate = gate,
+        );
+        vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()
+    }
+
+    /// Rules (`registerOutputRejectReason`, `isFlipFlop`, `isRegisterBank`): an ff register and a
+    /// statetable register (no ff group) are flip-flops — the arcs into the output decide, not
+    /// the statetable. A latch is rejected for its latch group; a statetable latch, whose enable
+    /// arc reads as clock-to-output, is rejected by its data-to-output arc from the checked data
+    /// input. A clock gate is never a register; a cell with a clocked output and neither a
+    /// sequential group nor a statetable (a macro) is not a flip-flop although its output is a
+    /// register output; a combinational output has no clock-to-output arc; no cell or no output
+    /// is its own reason. An asynchronous clear (a recovery check, a clear arc) is no
+    /// transparency. A single-bit register is not a bank.
+    #[test]
+    fn the_arcs_into_an_output_decide_a_register() {
+        let lib = register_library();
+        let c = |n: &str| lib.cells.get(n);
+        let why = |n: &str, o: &str| register_output_reject_reason(c(n), Some(o));
+        assert_eq!(why("FF", "Q"), RegisterOutputReject::None);
+        assert_eq!(why("STFF", "Q"), RegisterOutputReject::None);
+        assert_eq!(why("FFR", "Q"), RegisterOutputReject::None, "a recovery check and a clear arc are not transparency");
+        assert!(is_flip_flop(c("FF")) && is_flip_flop(c("STFF")));
+        assert_eq!(why("LAT", "Q"), RegisterOutputReject::LatchGroup);
+        assert_eq!(why("STLAT", "Q"), RegisterOutputReject::TransparentDataArc);
+        assert!(!is_flip_flop(c("LAT")) && !is_flip_flop(c("STLAT")));
+        assert_eq!(why("CG", "GCK"), RegisterOutputReject::ClockGate);
+        assert!(!is_flip_flop(c("CG")));
+        assert_eq!(why("MACRO", "Q"), RegisterOutputReject::None);
+        assert!(!is_flip_flop(c("MACRO")));
+        assert_eq!(why("BUF", "Z"), RegisterOutputReject::NoClkToQ);
+        assert!(!is_flip_flop(c("BUF")));
+        assert_eq!(register_output_reject_reason(None, Some("Q")), RegisterOutputReject::NoCellOrOutput);
+        assert_eq!(register_output_reject_reason(c("FF"), None), RegisterOutputReject::NoCellOrOutput);
+        assert!(!is_flip_flop(None));
+        assert!(!is_register_bank(c("FF")));
+        assert_eq!(RegisterOutputReject::TransparentDataArc.name(), "transparent_data_arc");
+    }
+
+    /// Rule (`TimingRole::genericRole`): a latch enable arc is a clock-to-output arc, so a latch
+    /// output is rejected by its data arc (a latch arc), never by its enable arc.
+    #[test]
+    fn a_latch_enable_arc_reads_as_clock_to_output() {
+        assert_eq!(generic_role(Role::LatchEnToQ), Role::RegClkToQ);
+        assert_eq!(generic_role(Role::LatchDtoQ), Role::LatchDtoQ);
+        assert_eq!(generic_role(Role::Recovery), Role::Setup);
+        assert_eq!(generic_role(Role::RegSetClr), Role::RegSetClr);
+    }
 
     fn input(slew: f32) -> PreparedInputTiming {
         PreparedInputTiming::new(MAX, slew, 2)
