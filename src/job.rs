@@ -365,9 +365,14 @@ pub fn sdc_has_sim_or_clock_slew(s: &vyges_loom::sdc::Sdc) -> bool {
 ///   as its last fallback, which returns 0.0 when no margin exists: the same value.
 ///   `Sta::setClockGatingCheck` only invalidates arrivals. Any other form (a margin, objects,
 ///   -high/-low) changes gated-clock check slacks and stays refused.
+/// - `set_drive 0` with no `set_input_transition` and no `set_driving_cell`:
+///   `GraphDelayCalc::seedNoDrvrCellSlew` seeds the port at `load × 0` (no delay, a zero slew) and
+///   `Resizer::driveResistance` reads 0 — an undriven port's values. A drive resistance replaces
+///   an input transition's slew, so beside one, or with any other value, it stays refused.
 fn sdc_inert_for_repair(s: &vyges_loom::sdc::Sdc, cmd: &str) -> bool {
     match cmd {
         "set_wire_load_mode" => true,
+        "set_drive" => s.driving_cells.is_empty() && !s.env.iter().any(|e| e.cmd == "set_input_transition") && s.kept.iter().filter(|k| k.cmd == cmd).all(|k| k.number(0) == Some(0.0)),
         "set_clock_gating_check" => {
             let uses: Vec<_> = s.kept.iter().filter(|k| k.cmd == cmd).collect();
             !uses.is_empty()
@@ -2509,6 +2514,11 @@ mod tests {
         assert!(!inert(&format!("{clk}set_clock_gating_check -setup 0 [get_clocks clk]\n"), "set_clock_gating_check"));
         assert!(!inert(&format!("{clk}set_clock_gating_check -high -setup 0 [get_pins g/A]\n"), "set_clock_gating_check"));
         assert!(!inert(&format!("{clk}set_wire_load_model -name small\n"), "set_wire_load_model"));
+        // Rule (`seedNoDrvrCellSlew`): a zero drive resistance is an undriven port; a non-zero
+        // one, or a zero beside an input transition it would override, is not.
+        assert!(inert(&format!("{clk}set_drive -rise -max 0.0000 [get_ports {{a}}]\nset_drive -fall -max 0.0000 [get_ports {{a}}]\n"), "set_drive"));
+        assert!(!inert(&format!("{clk}set_drive -max 0.0000 [get_ports {{a}}]\nset_drive -max 0.5 [get_ports {{b}}]\n"), "set_drive"));
+        assert!(!inert(&format!("{clk}set_input_transition 0.1 [get_ports {{a}}]\nset_drive 0 [get_ports {{a}}]\n"), "set_drive"));
     }
 
     /// Upstream rule (`WriteSdc::writeExceptions` sorts by `ExceptionPathLess`; `ExceptionPath`
