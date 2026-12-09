@@ -1147,7 +1147,10 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     design.hold_skips(skips)?;
                 }
                 let inputs = Inputs { libs: &libs, masters: &m, dont_use: &dont_use, limits, clock_sources: &clock_sources, dbu, wire_rc, sdc: env, master_pins: mpins, sizing_limits: limits_of_block, clock_pattern: Default::default() };
-                let area0 = crate::odb_design::design_area(design.db);
+                // `RepairDesign::init` (OpenROAD #12556): `initDesignArea`, and the progress rows
+                // read the area the resizer tracks through every edit, not a recount.
+                crate::repair_setup::SetupDesign::init_design_area(&mut design);
+                let area0 = crate::repair_setup::SetupDesign::tracked_design_area(&design);
                 a.sta_levels = sta_levels.clone();
                 crate::stage("rd:env");
                 let r = repair_design::repair_design(&inputs, &mut design, &a, &mut trace);
@@ -1175,7 +1178,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     }
                 }
                 if let Ok(o) = &r {
-                    let area1 = crate::odb_design::design_area(design.db);
+                    let area1 = crate::repair_setup::SetupDesign::tracked_design_area(&design);
                     let row = |label: &str, area: f64, resized: usize, buffers: usize, repaired: usize, left: usize| format!("{label:>9} | {:>+8.1}% | {resized:>7} | {buffers:>7} | {repaired:>13} | {left:>9}", (area - area0) / area0 * 1e2);
                     let table = vec![
                         "Iteration |   Area    | Resized | Buffers | Nets repaired | Remaining".to_string(),
