@@ -740,7 +740,7 @@ fn prepare_setup_hold_check(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, d
         check_derate: g.timing_derate(end.edge, end.arc, false, mm),
         baseline_slack: f64::from(end.slack(&data)),
         setup: check_set.role == Role::Setup,
-        ignore_clock_latency: false,
+        ignore_clock_latency: end.ignore_clk_latency,
         gain_check: false,
     };
     // The check's clock slew: an ideal clock's, else the graph's, at `checkClkSlewMinMax` (the
@@ -765,15 +765,12 @@ fn prepare_setup_hold_check(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, d
 /// scene's setup check ends at the data pin, scene by scene. A check that cannot be prepared is
 /// skipped when its slack is at least [`UNSCORED_CHECK_SLACK_GUARD`]; otherwise it is the
 /// failure and ends the visit.
-fn collect_setup_hold_checks(swap: &FlipFlopSwap<'_, '_, '_, '_>, pin: &str, gain_check: bool, checks: &mut Vec<PreparedSetupHoldCheck>, failure: &mut &'static str, unmodelled: &mut Option<String>) {
+fn collect_setup_hold_checks(swap: &FlipFlopSwap<'_, '_, '_, '_>, pin: &str, gain_check: bool, checks: &mut Vec<PreparedSetupHoldCheck>, failure: &mut &'static str) {
     for (scene, (g, search)) in swap.t.gs.iter().zip(swap.t.ss).enumerate() {
         let Some(d_v) = vertex_of(g, pin, false) else { continue };
-        // A set_max_delay end at a register input (`PathEndPathDelay` with a check arc) is scored
-        // like the check itself in the reference; its end is not listed here.
-        if search.sdc.path_delays.iter().any(|pd| pd.min_max == MAX && !pd.false_path && pd.multicycle.is_none() && pd.group.is_none() && pd.to_pins.iter().any(|p| p == pin)) {
-            *unmodelled = Some(format!("a set_max_delay end at the register input {pin}"));
-            return;
-        }
+        // A set_max_delay end at a register input (`PathEndPathDelay` with a check arc) keeps the
+        // check's margin and capture clock: `check_ends` lists it in the check's place, and it is
+        // scored like the check (its required, and `ignoreClkLatency`, its own).
         for end in search.check_ends(d_v) {
             if !failure.is_empty() {
                 return;
@@ -850,7 +847,7 @@ fn prepare_checks(swap: &FlipFlopSwap<'_, '_, '_, '_>, gain_pin: Option<&str>, c
             *failure = "sequential_missing_data_pin";
             break;
         }
-        collect_setup_hold_checks(swap, &pin, gain_pin == Some(pin.as_str()), checks, failure, unmodelled);
+        collect_setup_hold_checks(swap, &pin, gain_pin == Some(pin.as_str()), checks, failure);
         pins.push(pin);
         if !failure.is_empty() || unmodelled.is_some() {
             break;
