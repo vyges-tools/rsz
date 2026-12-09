@@ -1537,7 +1537,7 @@ impl Repair<'_, '_> {
             e9(pe_checkpoint_wns_tolerance(pe)),
             u8::from(utilization_legal)
         ));
-        if utilization_legal && pe_accepts_batch(pe, wns, tns) {
+        if utilization_legal && pe_accepts_batch(pe, wns, tns, pe_all_moves_are_bank_swaps(pe, pool)) {
             if !fuzzy::less(pe.checkpoint_wns, wns) {
                 pe_event("checkpoints_saved_wns_tolerance", "", "", 1);
             }
@@ -1707,7 +1707,7 @@ impl Repair<'_, '_> {
             self.pe_update_timing(pe)?;
             let (wns, tns) = self.pe_measure_qor();
             pe_trace(&format!("VYGP|salv|{b}|after|wns={}|tns={}|util={}\n", e9(wns), e9(tns), u8::from(self.pe_within_max_utilization())));
-            if self.pe_within_max_utilization() && pe_accepts_batch(pe, wns, tns) {
+            if self.pe_within_max_utilization() && pe_accepts_batch(pe, wns, tns, pe_all_moves_are_bank_swaps(pe, pool)) {
                 pe_event("batches_salvaged", "", "", 1);
                 self.pe_save_batch_checkpoint(pe, wns, tns)?;
                 return Ok(true);
@@ -2781,12 +2781,17 @@ pub fn batch_improves_checkpoint(checkpoint_wns: f32, checkpoint_tns: f32, curre
 
 /// `acceptsBatch`: the batch improves the checkpoint; while the tail runs (it also takes
 /// estimator-rejected moves) a WNS gain may cost TNS only up to `wns_tail_tns_ratio` times itself.
-fn pe_accepts_batch(pe: &ParallelEval, wns_after: f32, tns_after: f32) -> bool {
+fn pe_accepts_batch(pe: &ParallelEval, wns_after: f32, tns_after: f32, all_bank_swaps: bool) -> bool {
     if !batch_improves_checkpoint(pe.checkpoint_wns, pe.checkpoint_tns, wns_after, tns_after, pe.best_checkpoint_wns, pe_checkpoint_wns_tolerance(pe)) {
         return false;
     }
     if pe.tail.active {
         let wns_gain = (wns_after - pe.checkpoint_wns).max(0.0);
+        // A batch of bank swaps only: its measured WNS gain outweighs its per-bit TNS losses —
+        // not while a speculative run keeps earlier missed batches in the journal.
+        if fuzzy::less(pe.checkpoint_wns, wns_after) && !pe.tail.speculating() && all_bank_swaps {
+            return true;
+        }
         if fuzzy::less(tns_after, pe.checkpoint_tns - wns_gain * pe.config.parallel_eval.wns_tail_tns_ratio) {
             pe_event("wns_tail_reject_tns", "", "", 1);
             return false;
@@ -2804,6 +2809,22 @@ fn pe_erase_batch_move(candidates: &mut Vec<usize>, instances: &mut Vec<Instance
         candidates.remove(at);
         instances.remove(at);
     }
+}
+
+/// `MoveCandidate::isBankSwap`: a SizeUp or VtSwap whose target's sequential estimator is of a
+/// register bank.
+fn pe_is_bank_swap(c: &Candidate, target: &Target) -> bool {
+    matches!(c.kind, Move::SizeUp | Move::VtSwap) && target.sequential_estimator.as_ref().is_some_and(|e| e.kind == crate::sequential_timing::FlipFlopKind::Bank)
+}
+
+/// `isBankSwap` of the committed move of evaluation `k`.
+fn pe_batch_move_is_bank_swap(pool: &BatchPool, k: usize) -> bool {
+    pool.evaluations[k].best_candidate().is_some_and(|c| pe_is_bank_swap(c, &pool.targets[k]))
+}
+
+/// `allMovesAreBankSwaps`: the batch has moves, every one a bank swap.
+fn pe_all_moves_are_bank_swaps(pe: &ParallelEval, pool: &BatchPool) -> bool {
+    !pe.batch_candidates.is_empty() && pe.batch_candidates.iter().all(|&k| pe_batch_move_is_bank_swap(pool, k))
 }
 
 /// `recordSwap`: a size or VT swap remembers the cell it replaces. (`replaceCell` finds masters
@@ -6151,12 +6172,31 @@ mod tests {
         pe.checkpoint_tns = -1e-9;
         let ratio = pe.config.parallel_eval.wns_tail_tns_ratio;
         // WNS +1e-12: TNS may fall by up to ratio * 1e-12.
-        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 0.5 * ratio * 1e-12));
-        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 2.0 * ratio * 1e-12), "no bound before the tail");
+        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 0.5 * ratio * 1e-12, false));
+        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 2.0 * ratio * 1e-12, false), "no bound before the tail");
         pe.tail.active = true;
         assert_eq!(pe_checkpoint_wns_tolerance(&pe), 0.0);
-        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 0.5 * ratio * 1e-12));
-        assert!(!pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 2.0 * ratio * 1e-12));
+        assert!(pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 0.5 * ratio * 1e-12, false));
+        assert!(!pe_accepts_batch(&pe, -0.99e-10, -1e-9 - 2.0 * ratio * 1e-12, false));
+    }
+
+    /// `acceptsBatch` under the tail (OpenROAD #12554): a batch of bank swaps only that gains WNS
+    /// is accepted whatever TNS it costs — not while speculating, not with another move in it.
+    #[test]
+    fn a_batch_of_bank_swaps_trades_tns_for_its_wns_gain_in_the_tail() {
+        let mut pe = ParallelEval::new(for_parallel_eval(Effort::High), 'P');
+        pe.reference_period = 1e-9;
+        pe.checkpoint_wns = -1e-10;
+        pe.best_checkpoint_wns = -1e-10;
+        pe.checkpoint_tns = -1e-9;
+        pe.tail.active = true;
+        let ratio = pe.config.parallel_eval.wns_tail_tns_ratio;
+        let tns = -1e-9 - 2.0 * ratio * 1e-12;
+        assert!(pe_accepts_batch(&pe, -0.99e-10, tns, true));
+        assert!(!pe_accepts_batch(&pe, -0.99e-10, tns, false), "a mixed batch keeps the TNS bound");
+        assert!(!pe_accepts_batch(&pe, -1e-10, -1e-9 - 1e-12, true), "no WNS gain, no exemption");
+        pe.tail.speculative_batches = 1;
+        assert!(!pe_accepts_batch(&pe, -0.99e-10, tns, true), "not while speculating");
     }
 
     /// `MissTabu` (upstream ParallelEvalState): `addTabu` skips an instance until batch
