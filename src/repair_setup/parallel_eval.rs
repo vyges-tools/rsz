@@ -1828,6 +1828,7 @@ impl Repair<'_, '_> {
             let kind = pool.evaluations[sw.evaluation_index].best_candidate().expect("a recorded swap is a committed evaluation's best candidate").kind;
             self.pe_reject_pending_cell_move(&sw.result, pe_result_type(kind), &pool.targets[sw.evaluation_index].driver_pin)?;
             pe.batch_swaps[at].reverted = true;
+            pe_erase_batch_move(&mut pe.batch_candidates, &mut pe.batch_instances, sw.evaluation_index);
         }
         let reverted = swaps.len() as i32;
         pe_trace(&format!("VYGP|revert|{}|n={reverted}\n", pe.batch_index));
@@ -2792,6 +2793,17 @@ fn pe_accepts_batch(pe: &ParallelEval, wns_after: f32, tns_after: f32) -> bool {
         }
     }
     true
+}
+
+/// `revertInPlace` (OpenROAD #12554): a move reverted in place leaves the batch as a re-commit
+/// without it would — its entry in the batch's moves and the parallel entry in its instances go,
+/// by the move's position (another kept move may record the same instance), so a later undo or
+/// speculation of the batch does not count it.
+fn pe_erase_batch_move(candidates: &mut Vec<usize>, instances: &mut Vec<InstanceRecord>, evaluation_index: usize) {
+    if let Some(at) = candidates.iter().position(|&k| k == evaluation_index) {
+        candidates.remove(at);
+        instances.remove(at);
+    }
 }
 
 /// `recordSwap`: a size or VT swap remembers the cell it replaces. (`replaceCell` finds masters
@@ -5789,6 +5801,21 @@ mod tests {
         assert!(size_up_option_grows(true, (10, 2.0), (20, 2.5)));
         assert!(size_up_option_grows(true, (10, 2.0), (10, 3.0)));
         assert!(!size_up_option_grows(true, (10, 2.0), (8, 1.0)));
+    }
+
+    // revertInPlace (OpenROAD #12554): the reverted move leaves the batch's moves and, at the
+    // same position, its instances; a kept move of the same instance keeps its record.
+    #[test]
+    fn a_move_reverted_in_place_leaves_the_batch_lists() {
+        let rec = |n: &str, id: u32| InstanceRecord { name: n.into(), id };
+        // u2 is moved twice (its record taken before each move: the second after a remake)
+        let mut candidates = vec![4, 7, 9];
+        let mut instances = vec![rec("u2", 2), rec("u1", 1), rec("u2", 3)];
+        pe_erase_batch_move(&mut candidates, &mut instances, 9);
+        assert_eq!(candidates, [4, 7]);
+        assert_eq!(instances, [rec("u2", 2), rec("u1", 1)]);
+        pe_erase_batch_move(&mut candidates, &mut instances, 5);
+        assert_eq!((candidates.len(), instances.len()), (2, 2));
     }
 
     fn stage_at(driver_pin: &str) -> crate::delay_estimator::DelayStageState {
