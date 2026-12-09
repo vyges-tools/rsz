@@ -3547,6 +3547,7 @@ fn build_size_up_options(ctx: &super::Ctx<'_>, cfg: &MtConfig, arc: &crate::dela
         return Ok(replacements);
     }
     let Some(scene_cell) = ctx.libs.scene_cell(arc.scene, cell).filter(|c| c.port(&drvr_port).is_some()) else { return Ok(replacements) };
+    let bank = crate::sequential_timing::is_register_bank(Some(scene_cell));
     let drive_r = scene_cell.drive_resistance(&drvr_port);
     let max_ratio = cfg.size_up_mt_max_drive_ratio;
     let limit_ratio = max_ratio > 0.0 && drive_r > 0.0;
@@ -3562,16 +3563,24 @@ fn build_size_up_options(ctx: &super::Ctx<'_>, cfg: &MtConfig, arc: &crate::dela
             continue;
         }
         let Some(corner) = ctx.libs.scene_cell(arc.scene, name).filter(|c| c.port(&drvr_port).is_some()) else { continue };
-        if cfg.dual_rf_drive_guard && !drive_res_no_higher_on_both_rf(scene_cell, corner, &drvr_port) {
+        if !bank && cfg.dual_rf_drive_guard && !drive_res_no_higher_on_both_rf(scene_cell, corner, &drvr_port) {
             continue;
         }
         let swappable_drive_r = corner.drive_resistance(&drvr_port);
-        if swappable_drive_r <= drive_r && (!limit_ratio || swappable_drive_r >= min_drive_r) {
+        if size_up_option_grows(bank, (current.area, drive_r), (master.area, swappable_drive_r)) && (!limit_ratio || swappable_drive_r >= min_drive_r) {
             let Some(ratio) = cell_cost_ratio(&cell_costs, &super::upsize_costs(ctx.sizing, name)) else { continue };
             replacements.push((name.clone(), ratio));
         }
     }
     Ok(replacements)
+}
+
+/// `buildSizeUpOptions`'s size-up test of a swappable cell, from (master area, drive resistance) of
+/// the current cell and of the swappable one: a stronger or equal drive — but for a register bank,
+/// a master no smaller, as a larger bank can better its worst bit while this output gets slower
+/// (OpenROAD #12554; a bank's options skip the dual-RF drive guard too).
+fn size_up_option_grows(bank: bool, current: (i64, f32), swappable: (i64, f32)) -> bool {
+    if bank { swappable.0 >= current.0 } else { swappable.1 <= current.1 }
 }
 
 /// `driveResNoHigherOnBothRf`: the candidate's drive resistance is no higher at rise and at fall.
@@ -5769,6 +5778,17 @@ mod tests {
         assert_eq!(vt_swap_guard_arc(&t).map(|a| a.scene), Some(0));
         t.sequential_estimator = Some(bare_sequential_estimator(&[]));
         assert!(vt_swap_guard_arc(&t).is_none());
+    }
+
+    // buildSizeUpOptions (OpenROAD #12554): a cell sizes up to a drive no weaker; a register
+    // bank instead to a master of no smaller area, whatever its output's drive.
+    #[test]
+    fn a_register_bank_sizes_up_by_area_not_drive() {
+        assert!(size_up_option_grows(false, (10, 2.0), (8, 2.0)));
+        assert!(!size_up_option_grows(false, (10, 2.0), (20, 2.5)));
+        assert!(size_up_option_grows(true, (10, 2.0), (20, 2.5)));
+        assert!(size_up_option_grows(true, (10, 2.0), (10, 3.0)));
+        assert!(!size_up_option_grows(true, (10, 2.0), (8, 1.0)));
     }
 
     fn stage_at(driver_pin: &str) -> crate::delay_estimator::DelayStageState {
