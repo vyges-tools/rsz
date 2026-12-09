@@ -255,6 +255,9 @@ pub fn mode_annotation(scenes: &[(f32, bool)]) -> Option<f32> {
     Some(scenes.iter().map(|&(limit, _)| limit).fold(f32::INFINITY, f32::min))
 }
 
+/// One load (scene 0's vertex) with its (scene, scene vertex, limit) in scene order.
+type LoadScenes = (usize, Vec<(usize, usize, f32)>);
+
 /// The forward pass of `RepairDesign::repairDesign`: each load (`items[k]`: scene `k`'s vertex,
 /// scene 0's, its limit, in the reference's order) whose max slew exceeds its limit on either
 /// transition in ANY scene is annotated, max rise and fall, in EVERY scene — the scenes are one
@@ -267,7 +270,7 @@ pub fn mode_annotation(scenes: &[(f32, bool)]) -> Option<f32> {
 /// each scene's annotated loads (scene 0's vertices), in order.
 pub fn annotate_load_slews(graphs: &mut [Graph<'_>], incs: &mut [vyges_sta::incr::IncTimer], items: &[Vec<(usize, usize, f32)>], parasitics: &[&std::collections::HashMap<String, vyges_sta::graph::NetParasitics>]) -> Result<Vec<Vec<Annotation>>, String> {
     // by level, each load (scene 0's vertex) once, with its (scene, scene vertex, limit) in scene order
-    let mut by_level: std::collections::BTreeMap<i32, Vec<(usize, Vec<(usize, usize, f32)>)>> = Default::default();
+    let mut by_level: std::collections::BTreeMap<i32, Vec<LoadScenes>> = Default::default();
     let mut at_load: std::collections::HashMap<usize, (i32, usize)> = Default::default();
     for (k, loads) in items.iter().enumerate() {
         for &(vk, v, limit) in loads {

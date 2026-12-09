@@ -2408,6 +2408,20 @@ fn is_hold_part(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-vyges_part" && w[1] == "hold")
 }
 
+/// The placer's grid and its fixed cells.
+type LegalGrid = (vyges_dpl::grid::Grid, vyges_dpl::grid::FixedCells);
+
+/// The detailed placer's grid for `legalCellPos` when no router holds one: built when the
+/// design has detailed routes (`Resizer::shouldLegalize`, OpenROAD #11872), else none.
+fn legal_grid_without_router(db: &Db, router: bool) -> Result<Option<Box<LegalGrid>>, String> {
+    if router || !crate::odb_design::should_legalize(false, crate::odb_design::have_detailed_routes(db)) {
+        return Ok(None);
+    }
+    let grid = vyges_dpl::grid::Grid::build(db)?;
+    let fixed = vyges_dpl::grid::FixedCells::build(db, &grid)?;
+    Ok(Some(Box::new((grid, fixed))))
+}
+
 #[cfg(test)]
 mod tests {
     /// Upstream rule (`proc repair_timing`, Resizer.tcl at 4155ac3): with neither `-setup` nor
@@ -2559,13 +2573,3 @@ mod tests {
     }
 }
 
-/// The detailed placer's grid for `legalCellPos` when no router holds one: built when the
-/// design has detailed routes (`Resizer::shouldLegalize`, OpenROAD #11872), else none.
-fn legal_grid_without_router(db: &Db, router: bool) -> Result<Option<Box<(vyges_dpl::grid::Grid, vyges_dpl::grid::FixedCells)>>, String> {
-    if router || !crate::odb_design::should_legalize(false, crate::odb_design::have_detailed_routes(db)) {
-        return Ok(None);
-    }
-    let grid = vyges_dpl::grid::Grid::build(db)?;
-    let fixed = vyges_dpl::grid::FixedCells::build(db, &grid)?;
-    Ok(Some(Box::new((grid, fixed))))
-}
