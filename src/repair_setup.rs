@@ -583,6 +583,30 @@ fn timed_all<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, e
     timed_levels(ctx, design, timer, edits, &Levels::ALL, read)
 }
 
+/// A diagnostic (`VYGP_PIN=<load pin>` with `VYGES_RSZ_PE_TRACE`): the wire delays into the pin
+/// as the graph holds them now, and whether the driver's net has a parasitic; `VYGW|<where>|...`,
+/// as the reference's v8 printer.
+pub(crate) fn vygw_probe(g: &Graph<'_>, design: &dyn Design, at: &str) {
+    let (Some(pin), Some(path)) = (std::env::var_os("VYGP_PIN"), std::env::var_os("VYGES_RSZ_PE_TRACE")) else { return };
+    let pin = pin.to_string_lossy();
+    let mut s = String::new();
+    for v in (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v) && g.vname_is(v, &pin)) {
+        for &e in &g.in_edges[v] {
+            if !matches!(g.edges[e].kind, vyges_sta::graph::EdgeKind::Wire) {
+                continue;
+            }
+            let net = g.vertex_net[v].map(|n| g.netlist.nets[n].name.clone()).unwrap_or_default();
+            let pi = u8::from(design.parasitics(0).contains_key(&net));
+            let d = &g.delay[e];
+            s.push_str(&format!("VYGW|{at}|{pin}|from={}|pi={pi}|rise={:.9e}|fall={:.9e}\n", g.vname(g.edges[e].from), d[0][MAX], d[1][MAX]));
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = f.write_all(s.as_bytes());
+    }
+}
+
 /// Nothing edited since the last take: no slot moved, so held graphs stand as they are.
 fn no_edits() -> TimerEdits {
     TimerEdits { slots: Some(Default::default()), ..TimerEdits::default() }
@@ -639,6 +663,7 @@ fn timed_levels<'n, R>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>
         inc.export(gk);
     }
     let g = &graphs[0];
+    vygw_probe(g, design, "timed");
     // A diagnostic: one pin's slews at every snapshot (`VYGES_RSZ_SNAP_PIN=pin:path`).
     if let Some((pin, path)) = std::env::var("VYGES_RSZ_SNAP_PIN").ok().as_deref().and_then(|s| s.split_once(':')).map(|(a, b)| (a.to_string(), b.to_string())) {
         if let Some(v) = (0..g.vertices.len()).position(|x| !g.is_free_vertex(x) && g.vname(x) == pin) {

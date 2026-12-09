@@ -1523,7 +1523,9 @@ impl Repair<'_, '_> {
     /// batch the checkpoint accepts is saved; a missed one is noted, then salvaged when it can be,
     /// else settled (undone: the WNS tail's speculation is not modelled).
     fn pe_judge_batch(&mut self, pe: &mut ParallelEval, pool: &BatchPool, pre_batch_wns: f32, batch_moves: &mut i32) -> Result<bool, Stop> {
+        vygw_mark("prejudge");
         let (wns, tns) = self.pe_measure_qor();
+        vygw_mark("judge");
         pe.stall.end_batch(*batch_moves);
         let utilization_legal = self.pe_within_max_utilization();
         pe_trace(&format!(
@@ -2003,6 +2005,7 @@ impl Repair<'_, '_> {
                 u8::from(swap.is_some()),
                 u8::from(result.accepted && keep)
             ));
+            vygw_mark("cmt");
             if !result.accepted {
                 continue;
             }
@@ -2124,11 +2127,14 @@ impl Repair<'_, '_> {
     fn pe_replacement_keeps_limits(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
         let flip_flop = target.sequential_estimator.is_some();
         let trace = |verdict: &str| pe_trace(&format!("VYGP|limits|{}|{replacement}|ff={}|{verdict}\n", target.inst, u8::from(flip_flop)));
+        vygw_mark("lim0");
         if !self.pe_replacement_preserves_max_cap(target, replacement, flip_flop)? {
             trace("maxcap=0");
             return Ok(false);
         }
+        vygw_mark("lim1");
         let keeps = !flip_flop || self.pe_replacement_keeps_output_limits(target, replacement)?;
+        vygw_mark("lim2");
         trace(if keeps { "maxcap=1|out=1" } else { "maxcap=1|out=0" });
         Ok(keeps)
     }
@@ -5134,6 +5140,14 @@ fn pe_prepared_lines(target: &Target, mask: u8, libs: &crate::preamble::Libs) ->
         s.push_str(&format!("VYGP|pfsn|{drv}|{k}|port={}|cap={}|dpc={}|sel={}|loads={}\n", n.input_port, e9i(n.input_cap), e9i(n.delay_per_cap), n.selected_arc as i32, loads.join(",")));
     }
     s
+}
+
+/// A marker for the `VYGP_PIN` wire-delay probe (`super::vygw_probe` prints the values at each
+/// timer pass).
+fn vygw_mark(at: &str) {
+    if std::env::var_os("VYGP_PIN").is_some() {
+        pe_trace(&format!("VYGW|{at}\n"));
+    }
 }
 
 /// The VYGP lines, appended to `VYGES_RSZ_PE_TRACE` (after the start state).
