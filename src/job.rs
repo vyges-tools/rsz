@@ -1093,13 +1093,13 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     // In the first library's capacitance unit, like the time unit.
                     design_max_capacitance: sdc.as_ref().and_then(|s| s.max_capacitance).map(|v| crate::timing::user_cap_to_sta(v, lib0.cap_scale)),
                     port_max_capacitance: sdc.as_ref().map(|s| sdc_port_cap_limits(s, lib0.cap_scale)).unwrap_or_default(),
-                    clock_slew_limits: BTreeMap::new(),
+                    // A clock-scoped set_max_transition: `clockSlewLimit`, `checkSlew` and
+                    // `checkLoadSlews` with the pins' clocks, from the repair's one search.
+                    clock_slew_limits: match sdc.as_ref() {
+                        Some(s) => sdc_clock_slew_limits(s, lib0.time_scale)?,
+                        None => BTreeMap::new(),
+                    },
                 };
-                // A clock-scoped set_max_transition (`clockSlewLimit`, `checkSlew` with the pin's
-                // clocks) is read by repair_timing only.
-                if sdc.as_ref().is_some_and(|s| !s.max_transition_objects.is_empty()) {
-                    return Err("set_max_transition on clocks: not modelled for repair_design".into());
-                }
                 if let Some(n) = inert_fanout_limit(limits.design_max_fanout, &libs) {
                     notes.push(n);
                 }
@@ -1193,8 +1193,20 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 // slack, so the repair searches on the constraints (ideal clocks: a propagated one
                 // is refused above). With no SDC every slack is INF and nothing is rerouted.
                 if a.reroute && gr_estimated {
+                    // `tryRerouteNet`'s slack searches again, so the repeaters made before it gain
+                    // clock domains the repair's start did not see.
+                    if !limits.clock_slew_limits.is_empty() {
+                        return Err("set_max_transition on clocks with repair_design -reroute: not modelled".into());
+                    }
                     let none = vyges_loom::sdc::Sdc::default();
                     a.search_sdc = Some(search_sdc_on(sdc.as_ref().unwrap_or(&none), &netlist, lib0.time_scale, false, false)?);
+                }
+                // The clock domains of a clock-scoped slew limit: `checkSlewsPreamble`'s and
+                // `findAllArrivals`' search, once, on the constraints (ideal clocks).
+                if !limits.clock_slew_limits.is_empty() {
+                    if let Some(s) = sdc.as_ref() {
+                        a.search_sdc = Some(search_sdc_on(s, &netlist, lib0.time_scale, false, false)?);
+                    }
                 }
                 // `shouldLegalize` without a router (OpenROAD #11872): a design with detailed routes is
                 // legalized under placement parasitics too (`initMacrosAndGrid`).
