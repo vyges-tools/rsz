@@ -465,6 +465,12 @@ mod tests {
         assert!(tight.met());
         assert_eq!(report_vt_budgets(&tight, true), ["[WARNING RSZ-3269] VT budget 1 not met: 1 of 8 logic cells (12.50%), limit 10%."]);
         assert_eq!(report_vt_budgets(&c, false), ["[INFO RSZ-3265] VT budget 1: 2 of 8 logic cells (25.00%), limit 25%."]);
+        // A movable instance whose every higher VT is in the group cannot leave it either.
+        let both = [VtBudget { cells: vec!["INV_SL".into(), "INV_L".into()], max_percent: 0.0 }];
+        let mut c = VtBudgetCounts::new(&both, false);
+        c.count(&[inst("INV_SL", true, &["INV_L"]), inst("INV_SL", true, &["INV_R", "INV_L"])]);
+        assert_eq!((c.group_count(0), c.locked(0), c.limit(0)), (2, 1, 0));
+        assert_eq!(report_vt_budgets(&c, false)[1], "[WARNING RSZ-3268] VT budget 1: 1 of its cells cannot change VT, more than its limit of 0.");
     }
 
     fn two_vts() -> vyges_sta::liberty::Library {
