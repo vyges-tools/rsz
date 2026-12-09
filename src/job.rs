@@ -1142,7 +1142,10 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     let none = vyges_loom::sdc::Sdc::default();
                     a.search_sdc = Some(search_sdc_on(sdc.as_ref().unwrap_or(&none), &netlist, lib0.time_scale, false, false)?);
                 }
-                let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, sdc_pins: sdc.as_ref().map(sdc_cap_pins).unwrap_or_default(), gr, ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
+                // `shouldLegalize` without a router (OpenROAD #11872): a design with detailed routes is
+                // legalized under placement parasitics too (`initMacrosAndGrid`).
+                let legal_grid = legal_grid_without_router(&db, gr.is_some())?;
+                let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, sdc_pins: sdc.as_ref().map(sdc_cap_pins).unwrap_or_default(), gr, legal_grid, ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
                 if let Some(skips) = held {
                     design.hold_skips(skips)?;
                 }
@@ -1851,7 +1854,10 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     let core = (core != (0, 0, 0, 0)).then_some(core);
                     let port_caps = env.port_pin_cap.clone();
                     let sdc_nets: BTreeSet<String> = s.env.iter().filter(|e| e.cmd == "set_load" && e.accessor == "get_nets").flat_map(|e| e.objects.iter().cloned()).collect();
-                    let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, propagated: clock_propagated, sdc_nets, sdc_pins: sdc_cap_pins(s), gr, ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
+                    // `shouldLegalize` without a router (OpenROAD #11872): a design with detailed routes is
+                    // legalized under placement parasitics too (`initMacrosAndGrid`).
+                    let legal_grid = legal_grid_without_router(&db, gr.is_some())?;
+                    let mut design = CliDesign { constants: constants.clone(), constraints: constraints.clone(), alpha: routing_alpha, estimating, core, port_caps, propagated: clock_propagated, sdc_nets, sdc_pins: sdc_cap_pins(s), gr, legal_grid, ..CliDesign::new(&mut db, &rc, &liberty, &libs, &clock_sources, netlist, parasitics, info) };
                     if let Some(skips) = held {
                         design.hold_skips(skips)?;
                     }
@@ -2541,4 +2547,15 @@ mod tests {
         ]);
         assert!(find_resize_slacks_violation_counters(&repair_design::Outcome::default()).is_empty(), "no counts, no lines");
     }
+}
+
+/// The detailed placer's grid for `legalCellPos` when no router holds one: built when the
+/// design has detailed routes (`Resizer::shouldLegalize`, OpenROAD #11872), else none.
+fn legal_grid_without_router(db: &Db, router: bool) -> Result<Option<Box<(vyges_dpl::grid::Grid, vyges_dpl::grid::FixedCells)>>, String> {
+    if router || !crate::odb_design::should_legalize(false, crate::odb_design::have_detailed_routes(db)) {
+        return Ok(None);
+    }
+    let grid = vyges_dpl::grid::Grid::build(db)?;
+    let fixed = vyges_dpl::grid::FixedCells::build(db, &grid)?;
+    Ok(Some(Box::new((grid, fixed))))
 }

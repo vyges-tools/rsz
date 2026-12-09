@@ -73,6 +73,10 @@ pub struct CliDesign<'a> {
     pub stale_out_arcs: BTreeMap<String, String>,
     /// The global router alive across the repair, when the parasitics are global-route ones.
     pub gr: Option<GrLive>,
+    /// The detailed placer's grid without a router (`initMacrosAndGrid` under `shouldLegalize`
+    /// with placement parasitics on a design that has detailed routes, OpenROAD #11872): each new
+    /// or resized instance is moved to a legal site as under global routes.
+    pub legal_grid: Option<Box<(vyges_dpl::grid::Grid, vyges_dpl::grid::FixedCells)>>,
     /// A router callback this engine refuses (raised at the next parasitics update).
     pub gr_error: Option<String>,
     /// Inside a journal undo on global-route parasitics: the estimator's callbacks put the nets
@@ -801,6 +805,7 @@ impl<'a> CliDesign<'a> {
             timer: TimerLog::default(),
             stale_out_arcs: BTreeMap::new(),
             gr: None,
+            legal_grid: None,
             gr_error: None,
             undoing: false,
             skips: None,
@@ -1585,7 +1590,11 @@ impl CliDesign<'_> {
     /// estimation": the instance moved to the nearest site and row when it is not on one (a MOVE:
     /// the router marks its nets dirty).
     pub fn gr_legal_cell_pos(&mut self, inst: &str) -> Result<(), String> {
-        let Some(gr) = self.gr.as_ref() else { return Ok(()) };
+        let (grid, fixed) = match (self.gr.as_ref(), self.legal_grid.as_deref()) {
+            (Some(gr), _) => (&gr.grid, &gr.fixed),
+            (None, Some((grid, fixed))) => (grid, fixed),
+            (None, None) => return Ok(()),
+        };
         if self.db.inst_is_fixed(inst) {
             return Ok(());
         }
@@ -1599,14 +1608,14 @@ impl CliDesign<'_> {
         // A diagnostic: each instance `pointOffMacro` moves off a block (`<inst> <x> <y> -> <core-
         // relative point>`), appended to `VYGES_RSZ_POM_TRACE` — the witness that the rule fired.
         if let Ok(path) = std::env::var("VYGES_RSZ_POM_TRACE") {
-            let init = (x - gr.grid.core.0, y - gr.grid.core.1);
-            if let Some(pt) = gr.grid.point_off_macro(&gr.fixed, init, w, h).filter(|&pt| pt != init) {
+            let init = (x - grid.core.0, y - grid.core.1);
+            if let Some(pt) = grid.point_off_macro(fixed, init, w, h).filter(|&pt| pt != init) {
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
                 writeln!(f, "{inst} {x} {y} -> {} {}", pt.0, pt.1).map_err(|e| format!("{path}: {e}"))?;
             }
         }
-        if let Some((nx, ny)) = gr.grid.legal_cell_pos(&gr.fixed, x, y, w, h) {
+        if let Some((nx, ny)) = grid.legal_cell_pos(fixed, x, y, w, h) {
             self.db.set_inst_location(inst, nx, ny).map_err(|e| e.to_string())?;
             self.gr_inst_moved(inst);
         }
@@ -2668,6 +2677,24 @@ pub fn design_area(db: &Db) -> f64 {
 /// `Resizer::clampLocToCore`: with a core, the origin held inside it so the master fits — the
 /// upper bound is `max(core min, core max − master size)`, so a master wider than the core sits at
 /// the core's lower edge. No core (`core_exists_` false): unchanged.
+/// `GlobalRouter::isDetailedRouted(net)`: a net that is not special, of wire type ROUTED, with a
+/// wire. `haveDetailedRoutes`: any net of the block.
+pub fn is_detailed_routed(special: bool, wire_type: &str, has_wire: bool) -> bool {
+    !special && wire_type == "ROUTED" && has_wire
+}
+
+pub fn have_detailed_routes(db: &Db) -> bool {
+    db.net_names().iter().any(|n| is_detailed_routed(db.net_is_special(n), &db.net_get_wire_type(n), db.net_has_wire(n)))
+}
+
+/// `Resizer::shouldLegalize` (OpenROAD #11872 at the b6cfa691 pin): new and resized instances are
+/// legalized (`initMacrosAndGrid`, `legalCellPos`) under global- or detailed-route parasitics, or
+/// when the design has detailed routes (`have_detailed_routes_`, read in `resizePreamble`)
+/// whatever the parasitics.
+pub fn should_legalize(route_parasitics: bool, detailed_routes: bool) -> bool {
+    route_parasitics || detailed_routes
+}
+
 pub fn clamp_loc_to_core(core: Option<(i32, i32, i32, i32)>, (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
     let Some((x0, y0, x1, y1)) = core else { return (x, y) };
     let x_max = x0.max(x1 - w);
@@ -2975,6 +3002,20 @@ mod tests {
         assert_eq!(nets_left_by_deletion(nets.into_iter(), &["n1", "n2"]), ["VDD", "VSS"]);
         assert!(supply_sig_type("POWER") && supply_sig_type("GROUND"));
         assert!(!supply_sig_type("SIGNAL") && !supply_sig_type("CLOCK") && !supply_sig_type(""));
+    }
+
+    /// Rule (`Resizer::shouldLegalize` + `GlobalRouter::isDetailedRouted`, OpenROAD #11872): a
+    /// routed design (a non-special ROUTED net with a wire) is legalized under placement
+    /// parasitics too; a special net, a net with no wire, or another wire type is no route.
+    #[test]
+    fn a_detail_routed_design_is_legalized_under_any_parasitics() {
+        assert!(is_detailed_routed(false, "ROUTED", true));
+        assert!(!is_detailed_routed(true, "ROUTED", true));
+        assert!(!is_detailed_routed(false, "ROUTED", false));
+        assert!(!is_detailed_routed(false, "FIXED", true));
+        assert!(should_legalize(false, true));
+        assert!(should_legalize(true, false));
+        assert!(!should_legalize(false, false));
     }
 
     #[test]
