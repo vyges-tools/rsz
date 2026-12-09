@@ -2593,4 +2593,3 @@ mod tests {
         assert!(find_resize_slacks_violation_counters(&repair_design::Outcome::default()).is_empty(), "no counts, no lines");
     }
 }
-

@@ -1788,4 +1788,92 @@ mod tests {
         assert_eq!(port_drive_resistance(&t, g, port("driven")), 5e-9f32 / 2e-12f32);
         assert_eq!(port_drive_resistance(&t, g, port("bare")), 0.0);
     }
+
+    /// Rule (a `PathEndPathDelay` with a check arc, OpenROAD #12554): a set_max_delay ending at a
+    /// register's data input is collected in the place of that input's setup check and scored
+    /// like it — its baseline slack is the path delay's end slack and it carries the path delay's
+    /// `-ignore_clock_latency` flag — and it is no failure of the visit.
+    #[test]
+    fn a_max_delay_end_at_a_register_input_is_scored_as_its_check() {
+        use crate::timed_fixture as fx;
+        let libs = libs_of(fx::library());
+        let netlist = fx::netlist();
+        let none = HashMap::new();
+        let (equiv, dont_use, pin_id, master_pins, limits) = (Default::default(), BTreeSet::new(), HashMap::new(), HashMap::new(), Default::default());
+        let slack = |_: usize, _: usize, _: Option<usize>| f32::INFINITY;
+        let candidates = ["dff_slow".to_string()];
+        let setup_checks = |path_delay: Option<bool>| {
+            let mut sdc = fx::sdc();
+            if let Some(ignore) = path_delay {
+                sdc.path_delays.push(vyges_sta::sdc::PathDelay { from_pins: Vec::new(), from_clock: false, to_pins: vec!["f2/D".into()], to_clock: false, min_max: MAX, ignore_clk_latency: ignore, break_path: true, delay: 0.6e-9, false_path: false, multicycle: None, thrus: Vec::new(), group: None });
+            }
+            let gs = [fx::graph(&libs.libs, &netlist, &sdc)];
+            let ss = [fx::search(&gs[0], &sdc)];
+            let parasitics = |_: usize| &none;
+            let cps = [gs[0].ideal_clock.iter().copied().collect::<BTreeSet<usize>>()];
+            let t = Timer { libs: &libs, gs: &gs, ss: &ss, parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: &cps, pin_id: &pin_id, master_pins: &master_pins, limits: &limits, slack: &slack };
+            let swap = FlipFlopSwap { t: &t, inst: "f2", cell: "dff", candidates: &candidates };
+            let (mut checks, mut failure) = (Vec::new(), "");
+            collect_setup_hold_checks(&swap, "f2/D", false, &mut checks, &mut failure);
+            assert_eq!(failure, "", "a path-delay end is no failure");
+            let worst = ss[0].slack_of(fx::vertex(&gs[0], "f2/D", false), MAX, None);
+            checks.into_iter().filter(|c| c.setup).map(|c| (c.baseline_slack, c.ignore_clock_latency, f64::from(worst))).collect::<Vec<_>>()
+        };
+        let plain = setup_checks(None);
+        assert!(!plain.is_empty() && plain.iter().all(|&(_, ignore, _)| !ignore));
+        for ignore in [false, true] {
+            let checks = setup_checks(Some(ignore));
+            assert!(!checks.is_empty());
+            assert!(checks.iter().all(|&(_, i, _)| i == ignore), "the check carries the path delay's flag");
+            let base = checks.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            assert_eq!(base, checks[0].2, "the baseline is the path delay end's slack");
+            assert_ne!(base, plain.iter().map(|c| c.0).fold(f64::INFINITY, f64::min), "the 0.6 ns path delay, not the 1 ns clock, is checked");
+        }
+    }
+
+    /// Rules (upstream TestDelayEstimatorMt `FlipFlopSwapScoresItsWorstSetupSlack` and
+    /// `FlipFlopDrivingItsOwnDataInputIsScored`, on the clock-timed fixture): a launch flip-flop's
+    /// estimator scores its own cell as no change (legal, every gain 0) and a candidate the same on
+    /// every call and from every thread; a flip-flop whose Q drives its own D is still estimated —
+    /// its launch is replayed — rather than given up for a missing check context or model.
+    #[test]
+    fn a_launch_flip_flop_estimate_is_stable_and_covers_its_own_feedback() {
+        use crate::timed_fixture as fx;
+        let libs = libs_of(fx::library());
+        let sdc = fx::sdc();
+        let none = HashMap::new();
+        let (equiv, dont_use, pin_id, master_pins, limits) = (Default::default(), BTreeSet::new(), HashMap::new(), HashMap::new(), Default::default());
+        let swappable = ["dff".to_string(), "dff_slow".to_string()];
+        for feedback in [false, true] {
+            let mut netlist = fx::netlist();
+            if feedback {
+                // f1/D leaves `in` for f1's own output net q1.
+                let d = Conn::Inst(1, "D".into());
+                for net in netlist.nets.iter_mut() {
+                    let pins: Vec<Conn> = net.pins.iter().filter(|c| **c != d).cloned().collect();
+                    let q1 = net.name == "q1";
+                    *net = vyges_sta::netlist::Net { name: net.name.clone(), pins: if q1 { pins.into_iter().chain([d.clone()]).collect() } else { pins } }.into();
+                }
+            }
+            let gs = [fx::graph(&libs.libs, &netlist, &sdc)];
+            let ss = [fx::search(&gs[0], &sdc)];
+            let parasitics = |_: usize| &none;
+            let cps = [gs[0].ideal_clock.iter().copied().collect::<BTreeSet<usize>>()];
+            let slack = |k: usize, v: usize, rf: Option<usize>| ss[k].slack_of(v, MAX, rf);
+            let t = Timer { libs: &libs, gs: &gs, ss: &ss, parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: &cps, pin_id: &pin_id, master_pins: &master_pins, limits: &limits, slack: &slack };
+            let target = TargetView { inst: "f1", cell: "dff", pin: "f1/Q", capture_cell: false, endpoint_pin: "", scene: None };
+            let est = SequentialTimingEstimator::prepare(&t, &target, SideSlackRules::default(), None, false, &swappable, &[]).unwrap().unwrap();
+            assert_eq!(est.kind, FlipFlopKind::LaunchCell, "feedback {feedback}");
+            let identity = est.estimate(&libs, "dff");
+            assert!(identity.legal, "feedback {feedback}: {}", identity.reason);
+            assert_eq!((identity.gain, identity.target_gain), (0.0, 0.0), "feedback {feedback}");
+            let swap = est.estimate(&libs, "dff_slow");
+            assert_ne!(swap.reason, "sequential_missing_check_context", "feedback {feedback}");
+            assert_ne!(swap.reason, "sequential_missing_candidate_model", "feedback {feedback}");
+            let again: Vec<SequentialResult> = std::thread::scope(|sc| (0..4).map(|_| sc.spawn(|| est.estimate(&libs, "dff_slow"))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+            for r in again {
+                assert_eq!((r.legal, r.gain.to_bits(), r.target_gain.to_bits(), r.reason), (swap.legal, swap.gain.to_bits(), swap.target_gain.to_bits(), swap.reason), "feedback {feedback}");
+            }
+        }
+    }
 }

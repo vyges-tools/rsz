@@ -143,6 +143,8 @@ pub mod sequential_timing;
 pub mod sizing;
 pub mod swap_pins;
 pub mod timing;
+#[cfg(test)]
+pub(crate) mod timed_fixture;
 pub mod trace;
 pub mod unbuffer;
 pub mod virtual_cts;
