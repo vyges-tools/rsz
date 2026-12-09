@@ -5615,7 +5615,6 @@ mod tests {
     #[test]
     fn size_up_mt_scores_the_scaled_gain_less_the_side_loss() {
         use crate::delay_estimator::FailReason as F;
-        let t = with_context(target_at(0));
         let e = size_up_mt_estimate_of(&delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), 2.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason, e.tail_admissible, e.side_loss), (false, -2.0, Some(-2.0), "estimate_non_improving", false, None));
         let e = size_up_mt_estimate_of(&delay_estimate(false, 2.0, F::SideSlackFloorViolation, 1, 0.5), 2.0);
@@ -5638,7 +5637,6 @@ mod tests {
     #[test]
     fn vt_swap_mt_keeps_the_gain_only_of_a_non_improving_reject() {
         use crate::delay_estimator::FailReason as F;
-        let t = with_context(target_at(0));
         let e = vt_swap_mt_estimate_of(&delay_estimate(false, -2.0, F::EstimateNonImproving, 0, 0.0), 1.0);
         assert_eq!((e.legal, e.score, e.raw_gain, e.reason), (false, -2.0, Some(-2.0), "estimate_non_improving"));
         let e = vt_swap_mt_estimate_of(&delay_estimate(false, 2.0, F::DualRfNonImproving, 1, 0.5), 1.0);
