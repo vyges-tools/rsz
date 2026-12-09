@@ -185,12 +185,15 @@ impl BufferedNet {
                 node.fanout = lp.fanout_load.or(link_lib.default_fanout_load).unwrap_or(0.0);
                 node.max_load_slew = timing::max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, ctx.limits);
             }
-        } else if let Some(c) = ctx.sdc.port_pin_cap.get(&ctx.graph.vname(pin)) {
-            for rf in [RISE, FALL] {
-                if let Some(pin_cap) = c[rf][MAX] {
-                    node.cap = node.cap.max(pin_cap);
+        } else if is_port(ctx.graph, pin) {
+            if let Some(c) = ctx.sdc.port_pin_cap.get(&ctx.graph.vname(pin)) {
+                for rf in [RISE, FALL] {
+                    if let Some(pin_cap) = c[rf][MAX] {
+                        node.cap = node.cap.max(pin_cap);
+                    }
                 }
             }
+            node.max_load_slew = top_port_max_input_slew(ctx.limits);
         }
         self.push(node)
     }
@@ -465,7 +468,18 @@ pub fn trace_steiner(tree: &Tree, drvr_name: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Whether a vertex is a top-level port (its load node keeps the defaults).
+/// `Resizer::maxInputSlew(pin, scene)` of a top-level port (OpenROAD #12600 at the b6cfa691 pin;
+/// before it, INF): the design's `set_max_transition`, then the port's own, the smaller of those
+/// set and positive (`CheckSlews`' sources). A port's own limit is refused at the SDC read, and a
+/// clock slew limit too, so the design's is the one read here.
+pub fn top_port_max_input_slew(limits: &Limits) -> f32 {
+    match limits.design_max_transition {
+        Some(l) if l > 0.0 => INF.min(l),
+        _ => INF,
+    }
+}
+
+/// Whether a vertex is a top-level port (its load node: the port's pin load and slew limit).
 pub fn is_port(g: &Graph<'_>, v: usize) -> bool {
     matches!(g.vertices[v].conn, Conn::Port(_))
 }
@@ -473,6 +487,19 @@ pub fn is_port(g: &Graph<'_>, v: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Rule (`BufferedNet` load constructor + `Resizer::maxInputSlew(pin)`, OpenROAD #12600): a
+    // top-level port's load reads the design's set_max_transition as its slew limit (INF before;
+    // unset or non-positive: still INF).
+    #[test]
+    fn a_top_port_load_reads_the_design_max_transition() {
+        let mut l = Limits::default();
+        assert_eq!(top_port_max_input_slew(&l), INF);
+        l.design_max_transition = Some(0.4e-9);
+        assert_eq!(top_port_max_input_slew(&l), 0.4e-9);
+        l.design_max_transition = Some(0.0);
+        assert_eq!(top_port_max_input_slew(&l), INF);
+    }
 
     // Rule (makeBufferedNetSteiner): each non-self `n` link joins both lists, in branch order.
     #[test]

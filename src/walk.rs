@@ -316,7 +316,11 @@ impl Walk<'_, '_> {
 
     fn repair_net_load(&self, bn: &mut BufferedNet, n: usize, pin: usize, level: usize, st: &mut State<'_>, trace: &mut Trace) -> Result<Down, Stop> {
         let name = self.graph().vname(pin);
-        self.check_slew_limit(&name, bn.nodes[n].cap, bn.nodes[n].max_load_slew, self.corner, &mut st.pre)?;
+        // A top-level port's load is outside the design: a limit no buffer meets there is a
+        // violation to report, not a reason to stop (OpenROAD #12600).
+        if !crate::buffered_net::is_port(self.graph(), pin) {
+            self.check_slew_limit(&name, bn.nodes[n].cap, bn.nodes[n].max_load_slew, self.corner, &mut st.pre)?;
+        }
         crate::tpush!(trace, "l|{level}|{name}|{}|{}", g(f64::from(bn.nodes[n].cap)), g(f64::from(bn.nodes[n].max_load_slew)));
         Ok((0, vec![name]))
     }
