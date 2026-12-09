@@ -1311,13 +1311,24 @@ fn rebuffer_probe_of_net(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>],
     })
 }
 
+/// `Rebuffer::reportBnetFailure`, at `commitDrivers` in driver order (OpenROAD #12611): a buffer
+/// inside the tree whose own tree failed is RSZ-2002 on that buffer's input pin (the logger's
+/// error ends the run there); the driver's own failed import is RSZ-2001 on the driver.
+fn report_bnet_failure(drvr_pin: &str, inner: Option<&str>) -> Stop {
+    match inner {
+        Some(pin) => Stop::error("RSZ-2002", format!("failed bnet construction for {pin}")),
+        None => Stop::error("RSZ-2001", format!("failed bnet construction for {drvr_pin}")),
+    }
+}
+
 /// One driver's imported tree for `fullyRebuffer`, or why there is none.
 enum FullProbe {
     /// No vertex for the pin.
     Skip,
-    /// `importBufferTree` found no tree; the reference's error when the driver has fanout
-    /// (RSZ-2001), else nothing.
-    NoTree { fanout: bool, fanout_limit: f32, drvr_pin_max_slew: f32 },
+    /// `importBufferTree` found no tree, or a buffer inside it whose own tree failed: the
+    /// reference's error when the driver has fanout (`reportBnetFailure`), else nothing. `inner`
+    /// is the first such buffer's input pin.
+    NoTree { fanout: bool, inner: Option<String>, fanout_limit: f32, drvr_pin_max_slew: f32 },
     /// The tree with its loads annotated, the timer's slack at the driver (`sta_slack`).
     Ready(Box<rebuffer::Probe>, f32),
 }
@@ -1375,7 +1386,7 @@ fn import_buffer_tree<'a, 'g>(ctx: &'a Ctx<'_>, g: &'a Graph<'g>, search: Option
             None => {
                 let fanout = g.out_edges[bd].iter().any(|&e| matches!(g.edges[e].kind, EdgeKind::Wire));
                 if fanout && failed.is_none() {
-                    *failed = Some(format!("failed bnet construction for {pin}"));
+                    *failed = Some(pin.to_string());
                 }
             }
         }
@@ -1539,10 +1550,10 @@ fn full_probe(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], _cs: &[BTr
     let mut failed = None;
     let Some(root) = import_buffer_tree(ctx, g, ss.first(), design, removable, drvr, &mut nodes, &mut failed) else {
         let fanout = g.out_edges[drvr].iter().any(|&e| matches!(g.edges[e].kind, EdgeKind::Wire));
-        return FullProbe::NoTree { fanout, fanout_limit, drvr_pin_max_slew };
+        return FullProbe::NoTree { fanout, inner: None, fanout_limit, drvr_pin_max_slew };
     };
     if failed.is_some() {
-        return FullProbe::NoTree { fanout: true, fanout_limit, drvr_pin_max_slew };
+        return FullProbe::NoTree { fanout: true, inner: failed, fanout_limit, drvr_pin_max_slew };
     }
     import_areas(ctx, &mut nodes, root);
     let mut arrival_paths: [Option<(usize, vyges_sta::search::Path)>; 2] = [None, None];
@@ -1807,7 +1818,7 @@ impl Repair<'_, '_> {
             self.debug("rebuffer", 1, line);
             let (probe, sta_slack) = match probe {
                 FullProbe::Skip => continue,
-                FullProbe::NoTree { fanout: true, .. } => return Err(Stop::error("RSZ-2001", format!("failed bnet construction for {pin}"))),
+                FullProbe::NoTree { fanout: true, inner, .. } => return Err(report_bnet_failure(&pin, inner.as_deref())),
                 FullProbe::NoTree { .. } => continue,
                 FullProbe::Ready(p, s) => (p, s),
             };
@@ -6449,6 +6460,14 @@ mod tests {
         assert!(!c.has_moves(Move::Clone, 2));
         assert_eq!(c.blocking_buffer_removal(2), None);
         assert_eq!(c.blocking_buffer_removal(1), Some("it has been resized"));
+    }
+
+    /// Upstream rule (`Rebuffer::reportBnetFailure`; #12611 moves the report to `commitDrivers`):
+    /// a failed inner buffer tree is RSZ-2002 naming that buffer's pin, not RSZ-2001 on the driver.
+    #[test]
+    fn a_failed_inner_buffer_tree_is_rsz_2002_on_its_pin() {
+        assert_eq!(report_bnet_failure("u1/Z", Some("b1/A")), Stop::error("RSZ-2002", "failed bnet construction for b1/A".into()));
+        assert_eq!(report_bnet_failure("u1/Z", None), Stop::error("RSZ-2001", "failed bnet construction for u1/Z".into()));
     }
 
     /// Rule (`BufferCandidate::apply` / `RebufferMtCandidate::apply`, OpenROAD #12398 / #12518):
