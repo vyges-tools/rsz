@@ -387,6 +387,47 @@ fn sdc_inert_for_repair(s: &vyges_loom::sdc::Sdc, cmd: &str) -> bool {
     }
 }
 
+/// `set_max_transition` on clocks, as `Sdc.tcl` applies it: neither `-clock_path` nor
+/// `-data_path` sets both path kinds; `-rise` / `-fall` one edge, neither both; every clock named
+/// takes the value for those kinds and edges (`Clock::setSlewLimit`, a `RiseFallMinMax`), so a
+/// later command replaces an earlier one only where they overlap. Times in the first library's
+/// unit, as the design's limit. Ports and cells (the per-object limits) are refused.
+pub fn sdc_clock_slew_limits(s: &vyges_loom::sdc::Sdc, time_scale: f32) -> Result<crate::timing::ClockSlewLimits, String> {
+    use crate::timing::{CLK_PATH, DATA_PATH};
+    let mut out = crate::timing::ClockSlewLimits::new();
+    for d in &s.max_transition_objects {
+        if d.value.is_nan() || d.objects.accessor != "get_clocks" || !d.objects.flags.is_empty() {
+            return Err(format!("set_max_transition {} on [{} {}]: not modelled (the design and clocks are)", d.value, d.objects.accessor, d.objects.names.join(" ")));
+        }
+        let has = |f: &str| d.flags.iter().any(|x| x == f);
+        let kinds: Vec<usize> = match (has("-clock_path"), has("-data_path")) {
+            (false, false) | (true, true) => vec![CLK_PATH, DATA_PATH],
+            (true, false) => vec![CLK_PATH],
+            (false, true) => vec![DATA_PATH],
+        };
+        let edges: Vec<usize> = match (has("-rise"), has("-fall")) {
+            (true, false) => vec![vyges_sta::liberty::RISE],
+            (false, true) => vec![vyges_sta::liberty::FALL],
+            _ => vec![vyges_sta::liberty::RISE, vyges_sta::liberty::FALL],
+        };
+        let value = user_time_to_sta(d.value, time_scale);
+        for clk in &d.objects.names {
+            let l = out.entry(clk.clone()).or_default();
+            for &k in &kinds {
+                for &rf in &edges {
+                    l[k][rf] = Some(value);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether every `set_max_transition` on objects names clocks (see [`sdc_clock_slew_limits`]).
+fn sdc_max_transition_on_clocks_only(s: &vyges_loom::sdc::Sdc) -> bool {
+    !s.max_transition_objects.is_empty() && s.max_transition_objects.iter().all(|d| d.objects.accessor == "get_clocks")
+}
+
 pub fn sdc_cap_objects_modelled(s: &vyges_loom::sdc::Sdc) -> Result<(), String> {
     for (v, o) in &s.max_capacitance_objects {
         if v.is_nan() || !matches!(o.accessor.as_str(), "get_ports" | "get_pins") {
@@ -890,12 +931,13 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     return Err(format!("{path}: set_clock_latency read after set_propagated_clock (the latency makes the clock ideal again): not modelled"));
                 }
                 // set_max_transition / set_max_fanout / set_max_capacitance on the design are
-                // modelled (the limits); on any other object they are not. `group_path`: read by
+                // modelled (the limits), and set_max_transition on clocks for repair_timing; on any
+                // other object they are not. `group_path`: read by
                 // repair_timing's search (`search_sdc_on`), which refuses what it does not model.
                 let unmodelled: Vec<&str> = s
                     .ignored_affecting_timing()
                     .into_iter()
-                    .filter(|c| (*c != "set_max_transition" || s.max_transition_on_objects) && (*c != "set_max_fanout" || s.max_fanout_on_objects) && *c != "set_max_capacitance" && *c != "set_driving_cell" && *c != "set_propagated_clock" && *c != "set_max_delay" && *c != "set_min_delay" && *c != "group_path" && !SIM_AND_CLOCK_SLEW.contains(c) && !sdc_inert_for_repair(&s, c))
+                    .filter(|c| (*c != "set_max_transition" || (s.max_transition_on_objects && !sdc_max_transition_on_clocks_only(&s))) && (*c != "set_max_fanout" || s.max_fanout_on_objects) && *c != "set_max_capacitance" && *c != "set_driving_cell" && *c != "set_propagated_clock" && *c != "set_max_delay" && *c != "set_min_delay" && *c != "group_path" && !SIM_AND_CLOCK_SLEW.contains(c) && !sdc_inert_for_repair(&s, c))
                     .collect();
                 if !unmodelled.is_empty() {
                     return Err(format!("{path}: {} not modelled", unmodelled.join(", ")));
@@ -1053,6 +1095,11 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     port_max_capacitance: sdc.as_ref().map(|s| sdc_port_cap_limits(s, lib0.cap_scale)).unwrap_or_default(),
                     clock_slew_limits: BTreeMap::new(),
                 };
+                // A clock-scoped set_max_transition (`clockSlewLimit`, `checkSlew` with the pin's
+                // clocks) is read by repair_timing only.
+                if sdc.as_ref().is_some_and(|s| !s.max_transition_objects.is_empty()) {
+                    return Err("set_max_transition on clocks: not modelled for repair_design".into());
+                }
                 if let Some(n) = inert_fanout_limit(limits.design_max_fanout, &libs) {
                     notes.push(n);
                 }
@@ -1256,6 +1303,11 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     port_max_capacitance: sdc.as_ref().map(|s| sdc_port_cap_limits(s, lib0.cap_scale)).unwrap_or_default(),
                     clock_slew_limits: BTreeMap::new(),
                 };
+                // A clock-scoped set_max_transition (`clockSlewLimit`, `checkSlew` with the pin's
+                // clocks) is read by repair_timing only.
+                if sdc.as_ref().is_some_and(|s| !s.max_transition_objects.is_empty()) {
+                    return Err("set_max_transition on clocks: not modelled for repair_clock_nets".into());
+                }
                 let clock_sources: Vec<String> = sdc.as_ref().map(|s| s.clocks.iter().filter(|c| !c.is_virtual()).flat_map(|c| c.sources.iter().cloned()).collect()).unwrap_or_default();
                 // Per SDC clock, in the SDC's order: its source pins (a virtual clock has none).
                 let clocks: Vec<Vec<String>> = sdc.as_ref().map(|s| s.clocks.iter().map(|c| c.sources.clone()).collect()).unwrap_or_default();
@@ -1765,7 +1817,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         design_max_fanout: s.max_fanout.map(|v| v as f32),
                         design_max_capacitance: s.max_capacitance.map(|v| crate::timing::user_cap_to_sta(v, lib0.cap_scale)),
                         port_max_capacitance: sdc_port_cap_limits(s, lib0.cap_scale),
-                        clock_slew_limits: BTreeMap::new(),
+                        clock_slew_limits: sdc_clock_slew_limits(s, time_scale)?,
                     };
                     let wire_rc = {
                         rc.sort_clk_and_signal_layers();
@@ -2594,5 +2646,28 @@ mod tests {
             "[INFO RSZ-0038] Inserted 4 buffers in 2 nets.",
         ]);
         assert!(find_resize_slacks_violation_counters(&repair_design::Outcome::default()).is_empty(), "no counts, no lines");
+    }
+
+    /// Rules (`set_max_transition` in OpenSTA's Sdc.tcl, `Clock::setSlewLimit` into a
+    /// `RiseFallMinMax`): on clocks, neither `-clock_path` nor `-data_path` sets both path kinds;
+    /// `-rise` / `-fall` set one edge, neither both; a later command replaces only the kinds and
+    /// edges it names; times are in the library unit. A limit on a port or a cell is refused, and
+    /// only a file whose limits on objects are all on clocks passes the read.
+    #[test]
+    fn set_max_transition_on_clocks_sets_each_kind_and_edge() {
+        let read = |text: &str| super::sdc_clock_slew_limits(&vyges_loom::sdc::Sdc::parse(text).unwrap(), 1e-9);
+        let clk = "create_clock -name clk -period 1 [get_ports ck]\n";
+        let t = |v: f64| Some(super::user_time_to_sta(v, 1e-9));
+        let l = read(&format!("{clk}set_max_transition -data_path 0.013 [get_clocks clk]\n")).unwrap();
+        assert_eq!(l["clk"], [[None, None], [t(0.013), t(0.013)]]);
+        let l = read(&format!("{clk}set_max_transition 0.2 [get_clocks clk]\nset_max_transition -data_path 1 [get_clocks clk]\nset_max_transition -data_path -rise 0.012 [get_clocks clk]\n")).unwrap();
+        assert_eq!(l["clk"], [[t(0.2), t(0.2)], [t(0.012), t(1.0)]]);
+        let l = read(&format!("{clk}set_max_transition -clock_path -fall 0.3 [get_clocks clk]\n")).unwrap();
+        assert_eq!(l["clk"], [[None, t(0.3)], [None, None]]);
+        assert!(read("set_max_transition 0.3 [get_ports a]\n").is_err());
+        assert!(read("set_max_transition 0.3 [current_design]\n").unwrap().is_empty());
+        let on_clocks = |text: &str| super::sdc_max_transition_on_clocks_only(&vyges_loom::sdc::Sdc::parse(text).unwrap());
+        assert!(on_clocks(&format!("{clk}set_max_transition -data_path 0.013 [get_clocks clk]\n")));
+        assert!(!on_clocks(&format!("{clk}set_max_transition -data_path 0.013 [get_clocks clk]\nset_max_transition 0.3 [get_ports ck]\n")));
     }
 }
