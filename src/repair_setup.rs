@@ -1734,7 +1734,11 @@ impl Repair<'_, '_> {
         let (mut removed, mut inserted) = (0i64, 0i64);
         // `sta_->findRequireds()`: the whole timer, once, before the drivers
         let edits = self.design.take_timer_edits();
-        timed_all(self.ctx, self.design.as_design(), &mut self.timer, edits, |_, _, _| Ok(()))?;
+        // `sta_->worstSlack(max_)` after it: the pass-start worst slack the critical band is
+        // measured from (OpenROAD #12460)
+        let ctx = self.ctx;
+        let wns = timed_all(ctx, self.design.as_design(), &mut self.timer, edits, |gs, ss, cs| Ok(worst_slack(&setup_ends(ctx, gs, ss, cs)?).0))?;
+        let critical_limit = rebuffer::critical_limit(wns);
         // OpenROAD #12128: drivers on one level are not in each other's fanin or fanout, so the
         // edits are propagated to timing once per level (`timing_level`), from the loads of the
         // edited trees (`edited_loads`), not after every driver. (The resized-instance refresh is
@@ -1779,7 +1783,7 @@ impl Repair<'_, '_> {
             }
             let mut rb = rebuffer::Rebuf::new(rctx, &probe, self.debug_level("rebuffer"));
             let design = &*self.design;
-            let res = rb.fully_rebuffer_tree(sta_slack, &|root, sinks| design.steiner_points(root, sinks));
+            let res = rb.fully_rebuffer_tree(sta_slack, critical_limit, &|root, sinks| design.steiner_points(root, sinks));
             for (level, line) in std::mem::take(&mut rb.trace) {
                 match level {
                     Some(l) => self.debug("rebuffer", l, line),

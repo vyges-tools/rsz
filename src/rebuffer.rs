@@ -35,6 +35,49 @@ const SLEW_MARGIN: f32 = 20.0;
 const CAP_MARGIN: f32 = 20.0;
 /// `relaxation_factor_`: 0.05 since OpenROAD #12526 (was 0.01).
 const RELAXATION_FACTOR: f32 = 0.05;
+
+/// The upstream stage of an evenly spaced long-wire chain, relative to its other stages
+/// (`kUpstreamStageFractions`, OpenROAD #12460).
+const UPSTREAM_STAGE_FRACTIONS: [f32; 3] = [1.0, 0.5, 0.25];
+
+/// `stepToward`: the point `distance` along a Manhattan path from `from` to `to`, x and y in
+/// proportion to the remaining offsets (the whole offset when it is shorter).
+fn step_toward(from: (i32, i32), to: (i32, i32), distance: i32) -> (i32, i32) {
+    let (mut dx, mut dy) = (to.0 - from.0, to.1 - from.1);
+    if dx.abs() + dy.abs() >= distance {
+        let ratio = dx.abs() as f32 / (dx.abs() + dy.abs()) as f32;
+        let dx_abs = ((ratio * distance as f32) as i32).min(distance);
+        let dy_abs = distance - dx_abs;
+        dx = if dx > 0 { dx_abs } else { -dx_abs };
+        dy = if dy > 0 { dy_abs } else { -dy_abs };
+    }
+    (from.0 + dx, from.1 + dy)
+}
+
+/// `evenlySpacedChain`'s buffer distances from the load end: `i * length / (count + fraction)`
+/// for i in 1..=count (the int + float sum in float, the quotient in double, truncated).
+fn even_chain_distances(start: (i32, i32), target: (i32, i32), count: i32, upstream_fraction: f32) -> Vec<i32> {
+    let length = f64::from((target.0 - start.0).abs() + (target.1 - start.1).abs());
+    let spacing = length / f64::from(count as f32 + upstream_fraction);
+    (1..=count).map(|i| (spacing * f64::from(i)) as i32).collect()
+}
+/// `kCriticalSlackBand`: the fraction of the worst slack within which a failing net is critical
+/// in `fullyRebuffer` (OpenROAD #12460).
+const CRITICAL_SLACK_BAND: f32 = 0.1;
+
+/// `fullyRebuffer`'s `critical_limit`: the pass-start worst slack clamped to zero, plus a band of
+/// `kCriticalSlackBand` of it; none when nothing fails (OpenROAD #12460, eaac7e3bb6).
+pub fn critical_limit(worst_slack: f32) -> Option<FixedDelay> {
+    let worst = FixedDelay::from_secs(worst_slack.min(0.0));
+    let band = FixedDelay::from_secs(-CRITICAL_SLACK_BAND * worst.to_secs());
+    (worst < FixedDelay::ZERO).then_some(worst + band)
+}
+
+/// `inCriticalBand`: a constrained slack at or below the critical limit.
+pub fn in_critical_band(limit: Option<FixedDelay>, slack: f32) -> bool {
+    limit.is_some_and(|l| slack < INF && FixedDelay::from_secs(slack) <= l)
+}
+
 /// `kRebufferMaxFanout`.
 pub const REBUFFER_MAX_FANOUT: usize = 20;
 
@@ -863,6 +906,48 @@ impl Rebuf<'_> {
 
     /// `bufferSizeCanDriveLoad`: with `extra` dbu of signal wire, the size's slew into the load
     /// within its margined limit and the load within the size's margined max cap.
+    /// `Rebuffer::bufferAt`: `size` at `at` driving `head` through a wire on `layer`; none when
+    /// it cannot drive that load.
+    fn buffer_at(&mut self, head: usize, at: (i32, i32), layer: i32, size: usize) -> Option<usize> {
+        let wire_head = self.add_wire(head, at, layer, None);
+        if !self.can_drive(size, wire_head, 0) {
+            return None;
+        }
+        let bd = self.buffer_delay(size, self.nodes[wire_head].slack_rf, self.nodes[wire_head].cap);
+        let b = self.new_buffer(at, size, wire_head);
+        let (ws, wrf) = (self.nodes[wire_head].slack, self.nodes[wire_head].slack_rf);
+        let nb = &mut self.nodes[b];
+        nb.slack = ws - bd;
+        nb.slack_rf = wrf;
+        nb.delay = bd;
+        Some(b)
+    }
+
+    /// `Rebuffer::evenlySpacedChain`: `count` buffers from `head` toward `target` at spacing
+    /// `length / (count + upstream_fraction)`; none when a buffer cannot drive its stage.
+    fn evenly_spaced_chain(&mut self, head: usize, target: (i32, i32), layer: i32, size: usize, count: i32, upstream_fraction: f32) -> Option<usize> {
+        let start = self.loc(head);
+        let mut chain = Some(head);
+        for distance in even_chain_distances(start, target, count, upstream_fraction) {
+            chain = self.buffer_at(chain?, step_toward(start, target, distance), layer, size);
+        }
+        chain
+    }
+
+    /// The long-wire step's `add_chain`: wired to the segment's upstream end when the strongest
+    /// buffer can drive the remainder, kept in increasing cap order.
+    fn add_chain(&mut self, wired: &mut Vec<usize>, chain: usize, target: (i32, i32), layer: i32, strong: usize) {
+        let hl = self.loc(chain);
+        let remaining = (target.0 - hl.0).abs() + (target.1 - hl.1).abs();
+        if !self.can_drive(strong, chain, remaining) {
+            return;
+        }
+        let hw = self.add_wire(chain, target, layer, None);
+        let hc = self.nodes[hw].cap;
+        let at = wired.iter().position(|&o| self.nodes[o].cap >= hc).unwrap_or(wired.len());
+        wired.insert(at, hw);
+    }
+
     fn can_drive(&self, size: usize, n: usize, extra: i32) -> bool {
         let s = &self.ctx.sizes[size];
         let (wire_res, wire_cap) = self.ctx.signal_rc();
@@ -1141,50 +1226,38 @@ impl Rebuf<'_> {
                             best_appraisal = appraisal;
                         }
                     }
-                    let Some(mut h) = head else { continue };
+                    let Some(h) = head else { continue };
                     if wire_cap <= 0.0 {
                         continue;
                     }
-                    let mut inserted = false;
-                    loop {
-                        let hl = self.loc(h);
+                    // Step from the load end at the asymptotic spacing.
+                    let mut stepped = Some(h);
+                    let mut stepped_count = 0;
+                    while let Some(sh) = stepped {
+                        let hl = self.loc(sh);
                         let remaining = (target.0 - hl.0).abs() + (target.1 - hl.1).abs();
-                        let step = self.ctx.meters_to_dbu(f64::from(target_load - self.nodes[h].cap) / wire_cap);
+                        let step = self.ctx.meters_to_dbu(f64::from(target_load - self.nodes[sh].cap) / wire_cap);
                         if step >= remaining {
                             break;
                         }
-                        let (mut dx, mut dy) = (target.0 - hl.0, target.1 - hl.1);
-                        if dx.abs() + dy.abs() >= step {
-                            let ratio = dx.abs() as f32 / (dx.abs() + dy.abs()) as f32;
-                            let dx_abs = ((ratio * step as f32) as i32).min(step);
-                            let dy_abs = step - dx_abs;
-                            dx = if dx > 0 { dx_abs } else { -dx_abs };
-                            dy = if dy > 0 { dy_abs } else { -dy_abs };
+                        stepped = self.buffer_at(sh, step_toward(hl, target, step), layer, size);
+                        if stepped.is_some() {
+                            stepped_count += 1;
                         }
-                        let next = (hl.0 + dx, hl.1 + dy);
-                        let wire_head = self.add_wire(h, next, layer, None);
-                        let bd = self.buffer_delay(size, self.nodes[wire_head].slack_rf, self.nodes[wire_head].cap);
-                        if !self.can_drive(size, wire_head, 0) {
-                            inserted = false;
-                            break;
-                        }
-                        let b = self.new_buffer(next, size, wire_head);
-                        let (ws, wrf) = (self.nodes[wire_head].slack, self.nodes[wire_head].slack_rf);
-                        let nb = &mut self.nodes[b];
-                        nb.slack = ws - bd;
-                        nb.slack_rf = wrf;
-                        nb.delay = bd;
-                        h = b;
-                        inserted = true;
                     }
-                    if inserted {
-                        let hl = self.loc(h);
-                        let remaining = (target.0 - hl.0).abs() + (target.1 - hl.1).abs();
-                        if self.can_drive(strong, h, remaining) {
-                            let hw = self.add_wire(h, target, layer, None);
-                            let hc = self.nodes[hw].cap;
-                            let at = wired.iter().position(|&o| self.nodes[o].cap >= hc).unwrap_or(wired.len());
-                            wired.insert(at, hw);
+                    if let Some(sh) = stepped.filter(|_| stepped_count > 0) {
+                        self.add_chain(&mut wired, sh, target, layer, strong);
+                    }
+                    // The remainder of stepping is upstream; the same and one more buffer evenly
+                    // spaced are offered too, the upstream stage a fraction of the others
+                    // (OpenROAD #12460, 812759d9b2).
+                    if stepped_count > 0 {
+                        for count in [stepped_count, stepped_count + 1] {
+                            for fraction in UPSTREAM_STAGE_FRACTIONS {
+                                if let Some(even) = self.evenly_spaced_chain(h, target, layer, size, count, fraction) {
+                                    self.add_chain(&mut wired, even, target, layer, strong);
+                                }
+                            }
                         }
                     }
                 }
@@ -2165,9 +2238,10 @@ impl Rebuf<'_> {
     /// slacks annotated): timing annotated; the tree's slack error against the timer's
     /// (`sta_slack`); buffers stripped and the tree re-steinered; three timing passes (topology
     /// rewrite allowed; RSZ-2005 when none fits); the area target — a quarter of the projected
-    /// slack less the model's optimism, plus 1% of the critical delay — and five area passes.
+    /// slack less the model's optimism, plus `RELAXATION_FACTOR` of the critical delay, none on a
+    /// failing net in the critical band — and five area passes.
     /// `Ok(None)` when no timing solution was found; `Err` where the reference stops (RSZ-2004).
-    pub fn fully_rebuffer_tree(&mut self, sta_slack: f32, steiner: SteinerOverPoints<'_>) -> Result<Option<(usize, usize)>, String> {
+    pub fn fully_rebuffer_tree(&mut self, sta_slack: f32, critical_limit: Option<FixedDelay>, steiner: SteinerOverPoints<'_>) -> Result<Option<(usize, usize)>, String> {
         let original = self.probe.root;
         self.annotate_timing(original);
         let slack = self.slack_at_driver_pin(original).to_secs();
@@ -2187,8 +2261,15 @@ impl Rebuf<'_> {
         let (gate_delay, _, _) = self.drvr_pin_timing(t);
         let mut target = -FixedDelay::inf();
         if self.nodes[t].slack_rf.is_some() {
-            let relaxation = std_max(0.0, self.slack_at_driver_pin(t).to_secs() - std_min(error, 0.0)) / 4.0 + (std_max(gate_delay, 0.0) + self.critical_path_delay(t).to_secs()) * RELAXATION_FACTOR;
-            target = self.slack_at_driver_pin(t) - FixedDelay::from_secs(relaxation);
+            let timing_slack = self.slack_at_driver_pin(t);
+            // a failing net within the critical band of the worst slack recovers no area
+            // (OpenROAD #12460)
+            let critical = timing_slack < FixedDelay::ZERO && in_critical_band(critical_limit, sta_slack);
+            let mut relaxation = 0.0;
+            if !critical {
+                relaxation = std_max(0.0, timing_slack.to_secs() - std_min(error, 0.0)) / 4.0 + (std_max(gate_delay, 0.0) + self.critical_path_delay(t).to_secs()) * RELAXATION_FACTOR;
+            }
+            target = timing_slack - FixedDelay::from_secs(relaxation);
         }
         let mut area = Some(t);
         for i in 0..5 {
@@ -2271,6 +2352,36 @@ fn load_text(pin: &str, x: &str, y: &str, cap: &str, slack: &str, sl: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`fullyRebuffer` critical band, OpenROAD #12460): with the worst slack at -1 ns,
+    /// a driver slack up to -0.9 ns is critical; nothing is when no slack fails, and an
+    /// unconstrained driver never is.
+    #[test]
+    fn a_failing_net_near_the_worst_slack_is_critical() {
+        let l = critical_limit(-1.0e-9);
+        assert!(l.is_some_and(|l| (-900_002..=-899_998).contains(&l.0)), "{l:?}");
+        assert!(in_critical_band(l, -0.95e-9));
+        assert!(in_critical_band(l, -0.91e-9));
+        assert!(!in_critical_band(l, -0.8e-9));
+        assert!(!in_critical_band(l, INF));
+        assert_eq!(critical_limit(0.0), None);
+        assert_eq!(critical_limit(2.0e-9), None);
+        assert!(!in_critical_band(None, -5.0e-9));
+    }
+
+    /// Rule (`stepToward` / `evenlySpacedChain`, OpenROAD #12460): a chain of `count` buffers
+    /// spaced `length / (count + fraction)` from the load end, so the upstream stage is
+    /// `fraction` of the others; each point moves in x and y in proportion to the offsets.
+    #[test]
+    fn an_evenly_spaced_chain_leaves_a_fractional_upstream_stage() {
+        assert_eq!(even_chain_distances((0, 0), (900, 300), 2, 1.0), [400, 800]);
+        assert_eq!(even_chain_distances((0, 0), (900, 300), 2, 0.5), [480, 960]);
+        assert_eq!(even_chain_distances((0, 0), (1000, 0), 3, 0.25), [307, 615, 923]);
+        assert_eq!(step_toward((0, 0), (900, 300), 400), (300, 100));
+        assert_eq!(step_toward((100, 100), (-200, 100), 50), (50, 100));
+        assert_eq!(step_toward((0, 0), (10, 10), 50), (10, 10));
+        assert_eq!(UPSTREAM_STAGE_FRACTIONS, [1.0, 0.5, 0.25]);
+    }
 
     /// Rule (`Rebuffer::relaxation_factor_`, OpenROAD #12526 at the b6cfa691 pin): area recovery
     /// may give back 5% of the projected critical path delay (gate delay + path), not 1%.
