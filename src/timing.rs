@@ -25,6 +25,54 @@ pub struct Limits {
     /// `set_max_capacitance V [get_ports …]` (`Sdc::capacitanceLimit(port)`), farads, per top-level
     /// port; a later command on the same port replaces the value.
     pub port_max_capacitance: std::collections::BTreeMap<String, f32>,
+    /// `set_max_transition [-clock_path] [-data_path] [-rise] [-fall] V [get_clocks …]`
+    /// (`Clock::slewLimit(rf, clk_data, max)`), seconds, per clock name: `[CLK_PATH, DATA_PATH]`
+    /// by `[rise, fall]`; a later command on the same clock, path kind and edge replaces the value.
+    /// Empty: `Sdc::haveClkSlewLimits` is false and no check looks for a pin's clocks.
+    pub clock_slew_limits: ClockSlewLimits,
+}
+
+/// One clock's slew limits: `[CLK_PATH, DATA_PATH]` by `[rise, fall]`, each set or not.
+pub type EdgeKindLimits = [[Option<f32>; 2]; 2];
+
+/// [`Limits::clock_slew_limits`]: per clock name.
+pub type ClockSlewLimits = std::collections::BTreeMap<String, EdgeKindLimits>;
+
+/// `PathClkOrData::clk`: the limit of a pin on an ideal clock network.
+pub const CLK_PATH: usize = 0;
+/// `PathClkOrData::data`: the limit of any other pin of the clock's domain.
+pub const DATA_PATH: usize = 1;
+
+/// `Search::clockDomains(pin, mode)`: the clocks of the paths at the vertex — every path, clock
+/// and data, either edge and either analysis — as indices into the search's clocks, each once.
+pub fn clock_domains(s: &vyges_sta::search::Search<'_, '_>, v: usize) -> Vec<usize> {
+    let mut clks: Vec<usize> = s.paths.get(v).into_iter().flatten().filter_map(|p| p.tag.clk_edge).map(|e| e / 2).collect();
+    clks.sort_unstable();
+    clks.dedup();
+    clks
+}
+
+/// `Resizer::clockSlewLimit(pin, scene, rf)`: INF unless the constraints set a clock-scoped slew
+/// limit; else the smallest limit of edge `rf` over the pin's clock domains, the clock-path limit
+/// on an ideal clock pin (`ClkNetwork::isIdealClock`) and the data-path limit elsewhere. A domain
+/// without a limit of that kind and edge adds none.
+pub fn clock_slew_limit(limits: &Limits, s: &vyges_sta::search::Search<'_, '_>, v: usize, ideal_clock: bool, rf: usize) -> f32 {
+    if limits.clock_slew_limits.is_empty() {
+        return INF;
+    }
+    let clk_data = if ideal_clock { CLK_PATH } else { DATA_PATH };
+    let mut limit = INF;
+    for c in clock_domains(s, v) {
+        if let Some(l) = s.sdc.clocks.get(c).and_then(|clk| limits.clock_slew_limits.get(&clk.name)).and_then(|l| l[clk_data][rf]) {
+            limit = limit.min(l);
+        }
+    }
+    limit
+}
+
+/// `Resizer::clockSlewLimit(pin, scene)`: [`clock_slew_limit`], the smaller over both edges.
+pub fn clock_slew_limit_both(limits: &Limits, s: &vyges_sta::search::Search<'_, '_>, v: usize, ideal_clock: bool) -> f32 {
+    clock_slew_limit(limits, s, v, ideal_clock, RISE).min(clock_slew_limit(limits, s, v, ideal_clock, FALL))
 }
 
 /// `set_max_transition V` in the reference: Tcl `time_ui_sta` is `Unit::userToSta(double)` —
@@ -1033,5 +1081,36 @@ mod tests {
         assert_eq!(find_slew_limit(&lib(Some(4.0)), Direction::Output, None, &design), (2.0, true), "an output's default, looser, loses");
         assert_eq!(find_slew_limit(&lib(Some(1.5)), Direction::Output, None, &design), (1.5, true));
         assert_eq!(max_input_slew(&lib(Some(7.0)), Direction::Input, Some(0.0), &none), 7.0, "a 0 limit falls back");
+    }
+
+    /// Rules (`Resizer::clockSlewLimit(pin, scene, rf)` over `Search::clockDomains(pin, mode)`,
+    /// OpenROAD #12554): with no clock-scoped `set_max_transition` a pin's clock limit is INF.
+    /// With one, a pin takes the smallest limit of that edge over the clocks of the paths at it —
+    /// the data-path limit on a data pin, the clock-path limit on an ideal clock pin; a clock
+    /// that does not reach the pin, or sets only the other kind or edge, adds nothing.
+    #[test]
+    fn a_clock_slew_limit_is_the_tightest_over_the_pins_clocks() {
+        use crate::timed_fixture as fx;
+        let libs = vec![fx::library()];
+        let (netlist, sdc) = (fx::netlist(), fx::sdc());
+        let g = fx::graph(&libs, &netlist, &sdc);
+        let s = fx::search(&g, &sdc);
+        let (q1, d1, ck1, cb) = (fx::vertex(&g, "f1/Q", true), fx::vertex(&g, "f1/D", false), fx::vertex(&g, "f1/CLK", false), fx::vertex(&g, "b1/X", true));
+        let lim = |limits: &Limits, v: usize, rf: usize| clock_slew_limit(limits, &s, v, g.ideal_clock.contains(&v), rf);
+        let mut limits = Limits::default();
+        assert_eq!(lim(&limits, q1, RISE), INF);
+        // c: clock path 0.4 ns both edges, data path 0.2 ns rise only.
+        limits.clock_slew_limits.insert("c".into(), [[Some(0.4e-9), Some(0.4e-9)], [Some(0.2e-9), None]]);
+        assert_eq!(clock_domains(&s, q1), vec![0]);
+        assert_eq!((lim(&limits, q1, RISE), lim(&limits, q1, FALL)), (0.2e-9, INF));
+        assert!(g.ideal_clock.contains(&ck1) && g.ideal_clock.contains(&cb));
+        assert_eq!(lim(&limits, ck1, FALL), 0.4e-9, "an ideal clock pin takes the clock-path limit");
+        assert_eq!(lim(&limits, cb, RISE), 0.4e-9);
+        // c2 (data path 0.15 ns) reaches f1/D through the input delay on it, not f1/Q.
+        limits.clock_slew_limits.insert("c2".into(), [[None, None], [Some(0.15e-9), Some(0.15e-9)]]);
+        assert_eq!(clock_domains(&s, d1), vec![0, 1]);
+        assert_eq!((lim(&limits, d1, RISE), lim(&limits, d1, FALL)), (0.15e-9, 0.15e-9));
+        assert_eq!(lim(&limits, q1, FALL), INF);
+        assert_eq!(clock_slew_limit_both(&limits, &s, q1, false), 0.2e-9);
     }
 }

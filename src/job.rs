@@ -1051,6 +1051,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     // In the first library's capacitance unit, like the time unit.
                     design_max_capacitance: sdc.as_ref().and_then(|s| s.max_capacitance).map(|v| crate::timing::user_cap_to_sta(v, lib0.cap_scale)),
                     port_max_capacitance: sdc.as_ref().map(|s| sdc_port_cap_limits(s, lib0.cap_scale)).unwrap_or_default(),
+                    clock_slew_limits: BTreeMap::new(),
                 };
                 if let Some(n) = inert_fanout_limit(limits.design_max_fanout, &libs) {
                     notes.push(n);
@@ -1253,6 +1254,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     design_max_fanout: sdc.as_ref().and_then(|s| s.max_fanout).map(|v| v as f32),
                     design_max_capacitance: sdc.as_ref().and_then(|s| s.max_capacitance).map(|v| crate::timing::user_cap_to_sta(v, lib0.cap_scale)),
                     port_max_capacitance: sdc.as_ref().map(|s| sdc_port_cap_limits(s, lib0.cap_scale)).unwrap_or_default(),
+                    clock_slew_limits: BTreeMap::new(),
                 };
                 let clock_sources: Vec<String> = sdc.as_ref().map(|s| s.clocks.iter().filter(|c| !c.is_virtual()).flat_map(|c| c.sources.iter().cloned()).collect()).unwrap_or_default();
                 // Per SDC clock, in the SDC's order: its source pins (a virtual clock has none).
@@ -1763,6 +1765,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         design_max_fanout: s.max_fanout.map(|v| v as f32),
                         design_max_capacitance: s.max_capacitance.map(|v| crate::timing::user_cap_to_sta(v, lib0.cap_scale)),
                         port_max_capacitance: sdc_port_cap_limits(s, lib0.cap_scale),
+                        clock_slew_limits: BTreeMap::new(),
                     };
                     let wire_rc = {
                         rc.sort_clk_and_signal_layers();

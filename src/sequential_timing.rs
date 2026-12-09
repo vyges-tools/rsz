@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use vyges_sta::graph::{EdgeKind, Graph, NetParasitics};
-use vyges_sta::liberty::{ArcSet, Cell, Direction, Model, Role, MAX};
+use vyges_sta::liberty::{ArcSet, Cell, Direction, Model, Role, FALL, MAX, RISE};
 use vyges_sta::netlist::Conn;
 use vyges_sta::search::{CheckEnd, Path, Search};
 use vyges_sta::table::{AxisVar, Table};
@@ -1097,13 +1097,22 @@ fn output_max_cap(t: &Timer<'_, '_, '_>, scene: usize, cell: &str, port: &str) -
     crate::timing::tighter_max(t.limits.design_max_capacitance, own).unwrap_or(0.0)
 }
 
-/// `edgeSlewLimits`: the port's (or the design's) max-slew limit for each edge; no clock-scoped
-/// limits are modelled. INF without one.
-fn edge_slew_limits(t: &Timer<'_, '_, '_>, scene: usize, cell: &str, port: &str) -> [f32; 2] {
-    let Some(lib) = t.libs.scene_library(scene, cell) else { return [crate::timing::INF; 2] };
-    let Some(p) = lib.cells.get(cell).and_then(|c| c.port(port)).or_else(|| t.libs.scene_cell(scene, cell).and_then(|c| c.port(port))) else { return [crate::timing::INF; 2] };
-    let (limit, exists) = crate::timing::find_slew_limit(lib, p.direction, p.max_transition, t.limits);
-    [if exists { limit } else { crate::timing::INF }; 2]
+/// `edgeSlewLimits`: for each edge of output `dv`, the port's (or the design's) max-slew limit,
+/// or the clock-scoped limit of the pin for that edge when tighter
+/// ([`crate::timing::clock_slew_limit`], the pin's clock domains in this scene's search). INF
+/// without either.
+fn edge_slew_limits(t: &Timer<'_, '_, '_>, scene: usize, dv: usize, cell: &str, port: &str) -> [f32; 2] {
+    let port_limit = (|| {
+        let lib = t.libs.scene_library(scene, cell)?;
+        let p = lib.cells.get(cell).and_then(|c| c.port(port)).or_else(|| t.libs.scene_cell(scene, cell).and_then(|c| c.port(port)))?;
+        let (limit, exists) = crate::timing::find_slew_limit(lib, p.direction, p.max_transition, t.limits);
+        exists.then_some(limit)
+    })();
+    let ideal_clock = t.gs[scene].ideal_clock.contains(&dv);
+    [RISE, FALL].map(|rf| {
+        let limit = t.ss.get(scene).map_or(crate::timing::INF, |s| crate::timing::clock_slew_limit(t.limits, s, dv, ideal_clock, rf));
+        port_limit.map_or(limit, |p| limit.min(p))
+    })
 }
 
 /// `worstEdgeSlews`: the worst slew of each output edge of `port` (of `cell`) over the arcs into
@@ -1130,13 +1139,13 @@ fn worst_edge_slews(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, cell: &st
 
 /// `outputLimitSlacks`: the max capacitance against the larger edge load, and each edge's max
 /// slew against the worst slew over the arcs into the port.
-fn output_limit_slacks(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, cell: &str, port: &str, loads: [f32; 2]) -> OutputLimitSlacks {
+fn output_limit_slacks(swap: &FlipFlopSwap<'_, '_, '_, '_>, scene: usize, dv: usize, cell: &str, port: &str, loads: [f32; 2]) -> OutputLimitSlacks {
     let mut slacks = OutputLimitSlacks { cap: f32::INFINITY, slew: [f32::INFINITY; 2] };
     let cap_limit = output_max_cap(swap.t, scene, cell, port);
     if cap_limit > 0.0 {
         slacks.cap = cap_limit - loads[0].max(loads[1]);
     }
-    let limits = edge_slew_limits(swap.t, scene, cell, port);
+    let limits = edge_slew_limits(swap.t, scene, dv, cell, port);
     if limits.iter().all(|&l| l >= crate::timing::INF) {
         return slacks;
     }
@@ -1183,7 +1192,7 @@ fn keeps_output_limits(swap: &FlipFlopSwap<'_, '_, '_, '_>, output_pins: &[Strin
             if t.libs.scene_cell(scene, swap.cell).and_then(|c| c.port(port)).is_none() || g.vertex_net[dv].is_none() {
                 continue;
             }
-            let current = output_limit_slacks(swap, scene, swap.cell, port, loads);
+            let current = output_limit_slacks(swap, scene, dv, swap.cell, port, loads);
             for (i, candidate) in swap.candidates.iter().enumerate() {
                 if !keeps[i] {
                     continue;
@@ -1194,7 +1203,7 @@ fn keeps_output_limits(swap: &FlipFlopSwap<'_, '_, '_, '_>, output_pins: &[Strin
                 }
                 let delta = own_load_delta(swap, scene, dv, candidate);
                 let candidate_loads = [loads[0] + delta[0], loads[1] + delta[1]];
-                if output_limit_slacks(swap, scene, candidate, port, candidate_loads).worsens(&current) {
+                if output_limit_slacks(swap, scene, dv, candidate, port, candidate_loads).worsens(&current) {
                     keeps[i] = false;
                 }
             }
@@ -1787,6 +1796,45 @@ mod tests {
         // The larger edge: fall, 5 ns over 2 pF.
         assert_eq!(port_drive_resistance(&t, g, port("driven")), 5e-9f32 / 2e-12f32);
         assert_eq!(port_drive_resistance(&t, g, port("bare")), 0.0);
+    }
+
+    /// Rule (`edgeSlewLimits`, OpenROAD #12554): each edge of a register output is held at the
+    /// port's limit or, when tighter, the clock-scoped limit of the output pin for that edge — the
+    /// data-path limit of the clocks of its paths. A swap to a cell whose output slews past it
+    /// does not keep the output limits; under a limit of the other edge only, or none, it does.
+    #[test]
+    fn a_clock_data_path_limit_binds_a_flip_flop_swap() {
+        use crate::timed_fixture as fx;
+        let libs = libs_of(fx::library());
+        let (netlist, sdc) = (fx::netlist(), fx::sdc());
+        let gs = [fx::graph(&libs.libs, &netlist, &sdc)];
+        let ss = [fx::search(&gs[0], &sdc)];
+        let none = HashMap::new();
+        let parasitics = |_: usize| &none;
+        let (equiv, dont_use, pin_id, master_pins) = (Default::default(), BTreeSet::new(), HashMap::new(), HashMap::new());
+        let slack = |_: usize, _: usize, _: Option<usize>| f32::INFINITY;
+        // dff's Q slews 0.1 ns, dff_slow's 0.2 ns.
+        let cases: [(crate::timing::EdgeKindLimits, bool, &str); 5] = [
+            ([[None; 2]; 2], true, "no clock limit"),
+            ([[None; 2], [Some(0.15e-9), None]], false, "a rise-only data-path limit binds the rise edge"),
+            ([[None; 2], [None, Some(0.15e-9)]], false, "a fall-only data-path limit binds the fall edge"),
+            ([[Some(0.15e-9); 2], [None; 2]], true, "a clock-path limit does not bind a data pin"),
+            ([[None; 2], [Some(0.25e-9); 2]], true, "a looser data-path limit"),
+        ];
+        let limits: Vec<crate::timing::Limits> = cases
+            .iter()
+            .map(|(c, _, _)| {
+                let mut l = crate::timing::Limits::default();
+                if *c != [[None; 2]; 2] {
+                    l.clock_slew_limits.insert("c".into(), *c);
+                }
+                l
+            })
+            .collect();
+        for ((_, want, why), limits) in cases.iter().zip(&limits) {
+            let t = Timer { libs: &libs, gs: &gs, ss: &ss, parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: &[], pin_id: &pin_id, master_pins: &master_pins, limits, slack: &slack };
+            assert_eq!(replacement_keeps_output_limits(&t, "f1", "dff", "dff_slow"), *want, "{why}");
+        }
     }
 
     /// Rule (a `PathEndPathDelay` with a check arc, OpenROAD #12554): a set_max_delay ending at a
