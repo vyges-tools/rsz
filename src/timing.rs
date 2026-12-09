@@ -233,6 +233,16 @@ pub struct Annotation {
     pub violated: bool,
 }
 
+/// The forward pass's limit for scene 0's load `v` in scene `k`, as `Resizer::maxInputSlew(port,
+/// corner)` gives it: the LINK port must exist; the limit is the scene port's, the fallback default
+/// the link library's ([`max_input_slew_at`]). `(scene k's vertex, limit)`.
+pub fn load_limit(sc: &Scenes<'_, '_>, k: usize, v: usize, limits: &Limits) -> Option<(usize, f32)> {
+    let (link_lib, _) = port_of(sc.link(), v)?;
+    let vk = sc.at(k, v);
+    let (scene_lib, p) = port_of(&sc.graphs[k], vk)?;
+    Some((vk, max_input_slew_at(link_lib, scene_lib, p.direction, p.max_transition, limits)))
+}
+
 /// `RepairDesign::repairDesign`'s forward pass for one load at the b6cfa691 pin (OpenROAD #12535,
 /// #12543): the annotation is the MODE's, so one value holds the pin in every scene of the mode,
 /// violating or not. Given each scene's `(limit, violated)` (all scenes of one mode, in order),
