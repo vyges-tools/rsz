@@ -632,6 +632,8 @@ struct Levels {
 
 impl Levels {
     const ALL: Levels = Levels { delays: Upto::All, arrivals: Upto::All, requireds: Upto::All };
+    /// No pass: the graphs brought onto the edits and read as the last pass left them.
+    const NONE: Levels = Levels { delays: Upto::Skip, arrivals: Upto::Skip, requireds: Upto::Skip };
 }
 
 /// A pass's level limit on the timer's levels: `None` for every level, `Some(None)` for no pass.

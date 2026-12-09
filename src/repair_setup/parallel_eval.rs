@@ -2161,7 +2161,7 @@ impl Repair<'_, '_> {
         }
         let edits = self.design.take_timer_edits();
         let design = self.design.as_design();
-        super::timed_all(ctx, design, &mut self.timer, edits, |gs, ss, cs| {
+        super::timed_levels(ctx, design, &mut self.timer, edits, pe_limit_recheck_levels(), |gs, ss, cs| {
             let parasitics = |scene: usize| design.parasitics(scene);
             // Only the libraries, the graphs, their parasitics and the limits are read here.
             let (equiv, dont_use, pin_id) = (crate::sizing::EquivCells::default(), std::collections::BTreeSet::new(), HashMap::new());
@@ -2196,7 +2196,7 @@ impl Repair<'_, '_> {
         let inst = target.inst.clone();
         let edits = self.design.take_timer_edits();
         let design = self.design.as_design();
-        super::timed_all(ctx, design, &mut self.timer, edits, |gs, _, _| {
+        super::timed_levels(ctx, design, &mut self.timer, edits, pe_limit_recheck_levels(), |gs, _, _| {
             let g = &gs[0];
             let sc = crate::timing::Scenes::new(gs);
             let parasitics: Vec<&HashMap<String, vyges_sta::graph::NetParasitics>> = (0..gs.len()).map(|k| design.parasitics(k)).collect();
@@ -2910,6 +2910,15 @@ fn pe_bank_split(tail_active: bool, speculating: bool, improves_wns: bool, moves
 /// The nets on the instance's pins whose port (of its current cell) `pick` takes, in the order of
 /// the netlist's nets, each once: what `ensureWireParasitic` estimates again before a flip-flop
 /// swap reads a load (OpenROAD #12554, `estimate_wires`).
+/// The timer passes of a limit re-check at apply: none. The capacitance check and the output
+/// limits read loads off the parasitics and slews off the graph as they stand, with no delay
+/// calculation (OpenROAD's checks run none there). A pass here would time a net the batch edited
+/// before its wires are estimated again, and the estimate then leaves those delays in place (it
+/// invalidates none), so the net would keep its no-wire delays after the batch.
+fn pe_limit_recheck_levels() -> &'static super::Levels {
+    &super::Levels::NONE
+}
+
 fn pe_instance_nets(nl: &vyges_sta::netlist::Netlist, libs: &crate::preamble::Libs, inst: &str, cell: &str, pick: impl Fn(&vyges_sta::liberty::Port) -> bool) -> Vec<String> {
     let Some(c) = libs.link_cell(cell) else { return Vec::new() };
     nl.nets
@@ -5957,6 +5966,18 @@ mod tests {
         assert_eq!(pe_instance_nets(&nl, &libs, "ff", "F", grows), ["shared"]);
         assert_eq!(pe_instance_nets(&nl, &libs, "ff", "F", |p| p.direction.drives()), ["q"]);
         assert_eq!(pe_instance_nets(&nl, &libs, "gg", "F", |p| p.direction.drives()), ["z"]);
+    }
+
+    /// Rule (`replacementKeepsLimits` at apply): the re-check reads the timer as it stands. It
+    /// calculates no delays, arrivals or requireds, so a net an earlier move of the batch edited
+    /// keeps its delays pending until the batch's own timing update, which finds them on the
+    /// wires the re-check estimated again (repair_setup_parallel_eval_ff_output_max_cap_wire:
+    /// ff/Q0 -> gg/D1 stays 1.69 ps through both re-checks, then 3.47 ps, never 0).
+    #[test]
+    fn a_limit_recheck_at_apply_runs_no_timer_pass() {
+        use super::super::Upto;
+        let lv = pe_limit_recheck_levels();
+        assert!(matches!((&lv.delays, &lv.arrivals, &lv.requireds), (Upto::Skip, Upto::Skip, Upto::Skip)));
     }
 
     #[test]
