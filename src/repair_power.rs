@@ -251,6 +251,161 @@ pub fn higher_vt_cells(vt_equiv: &[String], cell: &str) -> Vec<String> {
     }
 }
 
+/// `PowerModel::PinInput`: one pin of a prepared instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinInput {
+    pub port: String,
+    pub output: bool,
+    /// Transitions per second (the activity read at `init`).
+    pub density: f32,
+    /// An input pin's slew per `[rise, fall]` (0 when not finite, negative or unbounded).
+    pub slews: [f32; 2],
+    /// An output pin's load (`loadCap(pin, scene, max)`).
+    pub load_cap: f32,
+}
+
+/// `PowerModel::Anchor`: the timer's power of the instance at `init` and the cell it had then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Anchor {
+    pub cell: String,
+    pub leakage: f32,
+    pub internal: f32,
+}
+
+/// `PowerModel::InstInput`: a prepared instance — its anchor, its cell now, the supply voltage
+/// and its pins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstInput {
+    pub anchor: Anchor,
+    pub cell: String,
+    pub voltage: f32,
+    pub pins: Vec<PinInput>,
+}
+
+/// `sanitize_slew` of `PowerModel::prepare`: a slew that is not finite, negative or at the
+/// unbounded value reads 0.
+pub fn sanitize_slew(slew: f32) -> f32 {
+    if !slew.is_finite() || slew < 0.0 || slew >= crate::timing::INF * 0.5 {
+        0.0
+    } else {
+        slew
+    }
+}
+
+/// What the power model reads of the libraries: the scene cell of a cell name (its power groups,
+/// arcs and pin capacitances), and the cell leakage (`Resizer::cellLeakage`) of a scene cell.
+pub struct PowerLibs<'a> {
+    pub scene_cell: &'a dyn Fn(&str) -> Option<&'a vyges_sta::liberty::Cell>,
+    pub leakage: &'a dyn Fn(&vyges_sta::liberty::Cell) -> Option<f32>,
+}
+
+fn find_pin<'p>(inst: &'p InstInput, port: &str) -> Option<&'p PinInput> {
+    inst.pins.iter().find(|p| p.port == port)
+}
+
+/// `PowerModel::energy`: the instance's table energy per second with `cell`. Per pin of the
+/// instance the cell has, each internal power group's table energy is the mean of its rise and
+/// fall values, read at the related pin's slew on the triggering edge (a negative-unate arc
+/// flips it, a clock-to-output arc reads the active clock edge) and at the pin's load; groups
+/// are averaged per related pin, and an output's transitions are split over its related pins by
+/// their densities.
+pub fn energy(inst: &InstInput, cell: &str, libs: &PowerLibs<'_>) -> f32 {
+    use vyges_sta::liberty::{Role, FALL, RISE};
+    let Some(sc) = (libs.scene_cell)(cell) else { return 0.0 };
+    let mut energy = 0.0f32;
+    for pin in &inst.pins {
+        if sc.port(&pin.port).is_none() {
+            continue;
+        }
+        let mut groups: Vec<(Option<&str>, f32, i32)> = Vec::new();
+        for power in sc.internal_powers.iter().filter(|ip| ip.port == pin.port) {
+            let related = power.related.as_deref();
+            let from = match related {
+                Some(r) if pin.output => find_pin(inst, r),
+                _ => Some(pin),
+            };
+            let Some(from) = from else { continue };
+            let (mut negative_unate, mut seq_clk_rf) = (false, None);
+            if let (true, Some(r)) = (pin.output, related) {
+                if let Some(k) = sc.arc_sets.iter().position(|a| a.from == r && a.to == pin.port) {
+                    // `sense() == negative_unate`: every arc flips its edge (the sense as the
+                    // reader made the arcs, stated or derived from the function).
+                    let set = &sc.arc_sets[k];
+                    negative_unate = !set.arcs.is_empty() && set.arcs.iter().all(|a| a.from_rf != a.to_rf);
+                    if set.role == Role::RegClkToQ {
+                        seq_clk_rf = set.arcs.first().map(|a| a.from_rf);
+                    }
+                }
+            }
+            let mut table_energy = 0.0f32;
+            for rf in [RISE, FALL] {
+                let from_rf = seq_clk_rf.unwrap_or(if negative_unate { 1 - rf } else { rf });
+                let val = vyges_sta::power::internal_energy(power.models[rf].as_ref(), from.slews[from_rf], pin.load_cap);
+                if val.is_finite() {
+                    table_energy += val;
+                }
+            }
+            match groups.iter_mut().find(|g| g.0 == related) {
+                Some(g) => {
+                    g.1 += table_energy / 2.0;
+                    g.2 += 1;
+                }
+                None => groups.push((related, table_energy / 2.0, 1)),
+            }
+        }
+        let mut density_sum = 0.0f32;
+        if pin.output {
+            for g in &groups {
+                density_sum += g.0.and_then(|r| find_pin(inst, r)).map_or(0.0, |f| f.density);
+            }
+        }
+        for g in &groups {
+            let mut weight = 1.0f32;
+            if let (true, Some(r), true) = (pin.output, g.0, density_sum > 0.0) {
+                weight = find_pin(inst, r).map_or(0.0, |f| f.density) / density_sum;
+            }
+            energy += pin.density * weight * g.1 / g.2 as f32;
+        }
+    }
+    energy
+}
+
+/// `PowerModel::gain`: the watts saved by swapping the prepared instance to `cell` (negative
+/// when it costs). The anchor's leakage scaled by the cell leakage change, its internal power
+/// scaled by the table energy change, and on each input pin the fanin net's switching power for
+/// the pin capacitance change (`0.5 V^2 density dC`); not finite reads 0.
+pub fn gain(inst: &InstInput, cell: &str, libs: &PowerLibs<'_>) -> f32 {
+    let anchor = &inst.anchor;
+    let leak = |c: &str| (libs.scene_cell)(c).and_then(|sc| (libs.leakage)(sc));
+    let mut gain = 0.0f32;
+    if let (Some(al), Some(l), Some(nl)) = (leak(&anchor.cell), leak(&inst.cell), leak(cell)) {
+        if al > 0.0 {
+            gain += anchor.leakage * (l - nl) / al;
+        }
+    }
+    let anchor_energy = energy(inst, &anchor.cell, libs);
+    if anchor_energy > 0.0 {
+        let current = energy(inst, &inst.cell, libs);
+        let new = energy(inst, cell, libs);
+        if current.is_finite() && new.is_finite() {
+            gain += anchor.internal * (current - new) / anchor_energy;
+        }
+    }
+    if let (Some(cur), Some(new)) = ((libs.scene_cell)(&inst.cell), (libs.scene_cell)(cell)) {
+        for pin in inst.pins.iter().filter(|p| !p.output) {
+            if cur.port(&pin.port).is_some() && new.port(&pin.port).is_some() {
+                let dc = crate::delay_estimator::port_capacitance(cur, &pin.port) - crate::delay_estimator::port_capacitance(new, &pin.port);
+                gain += 0.5f32 * inst.voltage * inst.voltage * pin.density * dc;
+            }
+        }
+    }
+    if gain.is_finite() {
+        gain
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +465,72 @@ mod tests {
         assert!(tight.met());
         assert_eq!(report_vt_budgets(&tight, true), ["[WARNING RSZ-3269] VT budget 1 not met: 1 of 8 logic cells (12.50%), limit 10%."]);
         assert_eq!(report_vt_budgets(&c, false), ["[INFO RSZ-3265] VT budget 1: 2 of 8 logic cells (25.00%), limit 25%."]);
+    }
+
+    fn two_vts() -> vyges_sta::liberty::Library {
+        let cell = |name: &str, leak: &str, cap: &str, rise: &str, fall: &str| {
+            format!(
+                r#"cell ({name}) {{ cell_leakage_power : {leak} ; pin (A) {{ direction : input ; capacitance : {cap} ; }}
+                pin (Y) {{ direction : output ; function : "!A" ;
+                  timing () {{ related_pin : "A" ; timing_sense : negative_unate ;
+                    cell_rise (t) {{ values ("1, 1", "1, 1") ; }} rise_transition (t) {{ values ("1, 1", "1, 1") ; }}
+                    cell_fall (t) {{ values ("1, 1", "1, 1") ; }} fall_transition (t) {{ values ("1, 1", "1, 1") ; }} }}
+                  internal_power () {{ related_pin : "A" ; rise_power (p) {{ values ({rise}) ; }} fall_power (p) {{ values ({fall}) ; }} }} }} }}"#
+            )
+        };
+        let text = format!(
+            r#"library (t) {{ time_unit : "1ns" ; capacitive_load_unit (1, ff) ; leakage_power_unit : "1nW" ; nom_voltage : 1 ;
+              lu_table_template (t) {{ variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ; index_1 ("0, 10") ; index_2 ("0, 10") ; }}
+              power_lut_template (p) {{ variable_1 : input_transition_time ; variable_2 : total_output_net_capacitance ; index_1 ("0, 10") ; index_2 ("0, 10") ; }}
+              {} {} }}"#,
+            cell("INV_R", "4", "2", r#""1, 1", "3, 3""#, r#""5, 5", "5, 5""#),
+            cell("INV_H", "1", "1", r#""0.5, 0.5", "1.5, 1.5""#, r#""2, 2", "2, 2""#)
+        );
+        vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()
+    }
+
+    fn prepared(anchor_leakage: f32, anchor_internal: f32) -> InstInput {
+        InstInput {
+            anchor: Anchor { cell: "INV_R".into(), leakage: anchor_leakage, internal: anchor_internal },
+            cell: "INV_R".into(),
+            voltage: 1.0,
+            pins: vec![
+                PinInput { port: "A".into(), output: false, density: 4.0, slews: [0.0, 10e-9], load_cap: 0.0 },
+                PinInput { port: "Y".into(), output: true, density: 2.0, slews: [0.0; 2], load_cap: 0.0 },
+            ],
+        }
+    }
+
+    /// Upstream rule (`PowerModel::energy`): an output's group reads the related input's slew on
+    /// the edge that triggers it (negative unate: the opposite one), averages rise and fall, and
+    /// weighs by the output's density; an input without groups adds nothing.
+    #[test]
+    fn energy_reads_the_triggering_edge_of_a_negative_unate_arc() {
+        let lib = two_vts();
+        let find = |c: &str| lib.cells.get(c);
+        let libs = PowerLibs { scene_cell: &find, leakage: &crate::sizing::cell_leakage };
+        let scale = vyges_sta::power::internal_energy(lib.cells["INV_R"].internal_powers[0].models[1].as_ref(), 0.0, 0.0) / 5.0;
+        let inst = prepared(0.0, 0.0);
+        // rise reads the fall slew (10 ns): 3; fall reads the rise slew: 5; (3 + 5) / 2 x 2 /s
+        assert!((energy(&inst, "INV_R", &libs) / scale - 8.0).abs() < 1e-4, "{}", energy(&inst, "INV_R", &libs) / scale);
+        assert!((energy(&inst, "INV_H", &libs) / scale - 3.5).abs() < 1e-4);
+    }
+
+    /// Upstream rule (`PowerModel::gain`): the anchor's leakage scales by the cell leakage
+    /// change, its internal power by the table energy change, and each input adds the fanin
+    /// net's switching power for its capacitance change.
+    #[test]
+    fn gain_scales_the_anchor_power_and_adds_the_fanin_switching() {
+        let lib = two_vts();
+        let find = |c: &str| lib.cells.get(c);
+        let libs = PowerLibs { scene_cell: &find, leakage: &crate::sizing::cell_leakage };
+        // leakage 10 x (4 - 1) / 4 = 7.5; internal 8 x (8 - 3.5) / 8 = 4.5
+        let g = gain(&prepared(10.0, 8.0), "INV_H", &libs);
+        assert!((g - 12.0).abs() < 1e-4, "{g}");
+        // 0.5 x 1 V^2 x 4 /s x (2 - 1) fF
+        let g = gain(&prepared(0.0, 0.0), "INV_H", &libs);
+        assert!((g / 2e-15 - 1.0).abs() < 1e-4, "{g}");
+        assert_eq!(gain(&prepared(10.0, 8.0), "INV_R", &libs), 0.0);
     }
 
     /// Upstream rule (`higherVtCells`): the equivalents before the cell in the least-leakage-first
