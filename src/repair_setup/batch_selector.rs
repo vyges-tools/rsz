@@ -7,7 +7,7 @@
 //! with `hardConflict` against each member in admission order, then `dependsOn`. The trace lines
 //! (`brank` … `bstat`) are the printer's, written where it writes them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::parallel_eval::{e9i, BatchSelectorConfig, MoveImpact};
 
@@ -93,18 +93,25 @@ pub struct BatchSelector {
     config: BatchSelectorConfig,
 }
 
-/// `BatchSelector::Admission`: the batch under construction — the selection, its members' impacts
-/// for the conflict checks, and the candidates already admitted (an `unordered_set` of pointers
-/// upstream, lookup only: here one flag per candidate position).
-struct Admission<'c> {
+/// `BatchSelector::Admission`: the batch under construction — the selection, the objects its
+/// members write, reconnect and change the timing of, pooled over all members (OpenROAD #12180,
+/// 50b7821: indexed per object, membership only), and the candidates already admitted (an
+/// `unordered_set` of pointers upstream, lookup only: here one flag per candidate position).
+#[derive(Default)]
+struct Admission {
     selection: BatchSelection,
-    impacts: Vec<&'c MoveImpact>,
+    write_instances: HashSet<String>,
+    write_nets: HashSet<String>,
+    reconnect_pins: HashSet<String>,
+    reconnect_instances: HashSet<String>,
+    timing_effect_instances: HashSet<String>,
+    timing_effect_nets: HashSet<String>,
     taken: Vec<bool>,
 }
 
-/// `intersects`: the two lists share an element.
-fn intersects(lhs: &[String], rhs: &[String]) -> bool {
-    lhs.iter().any(|value| rhs.contains(value))
+/// `sharesAny`: one of the objects is in the set.
+fn shares_any(objects: &[String], set: &HashSet<String>) -> bool {
+    objects.iter().any(|o| set.contains(o))
 }
 
 impl BatchSelector {
@@ -121,7 +128,7 @@ impl BatchSelector {
         ranked.sort_by(|&l, &r| descending(candidates[l].priority_score, candidates[r].priority_score));
         let order: Vec<String> = ranked.iter().map(|&k| candidates[k].evaluation_index.to_string()).collect();
         trace.push_str(&format!("VYGP|brank|n={}|cap={batch_cap}|reserve_worst={}|{}\n", ranked.len(), u8::from(reserve_worst), order.join(",")));
-        let mut admission = Admission { selection: BatchSelection::default(), impacts: Vec::with_capacity(ranked.len()), taken: vec![false; candidates.len()] };
+        let mut admission = Admission { taken: vec![false; candidates.len()], ..Admission::default() };
         let reserve = self.worst_reserve(ranked.len(), batch_cap, reserve_worst);
         trace.push_str(&format!("VYGP|bres|reserve={reserve}\nVYGP|bphase|reserve\n"));
         self.fill_worst_reserve(candidates, &ranked, reserve, &mut admission, trace);
@@ -144,11 +151,15 @@ impl BatchSelector {
         admission.selection
     }
 
-    /// `admit`: one candidate, unless its impact is incomplete or it conflicts with the batch:
-    /// the first member (in admission order) it hard-conflicts with gives the reason; with none,
-    /// the first member whose timing effect its estimate read is a forward dependency. The check
-    /// is one way: a member that read timing this candidate changes does not stop it.
-    fn admit<'c>(&self, candidate: &'c BatchCandidate, position: usize, admission: &mut Admission<'c>, trace: &mut String) -> bool {
+    /// `admit`: one candidate, unless its impact is incomplete or it conflicts with the batch,
+    /// checked against the pooled objects of all members in a fixed order — a written instance, a
+    /// written net, a reconnected pin, an instance written by one side and reconnected by the
+    /// other — so the reason is the first kind in that order any member conflicts by (OpenROAD
+    /// 50b7821; before, the first conflicting member's own first reason). With none, an estimate
+    /// that read timing a member changes is a forward dependency. The check is one way: a member
+    /// that read timing this candidate changes does not stop it. The trace's `at` is -1: the
+    /// indexed check names no member.
+    fn admit(&self, candidate: &BatchCandidate, position: usize, admission: &mut Admission, trace: &mut String) -> bool {
         let selection = &mut admission.selection;
         selection.stats.considered += 1;
         let mut verdict = |name: &str, at: i64| trace.push_str(&format!("VYGP|badm|{}|{name}|at={at}\n", candidate.evaluation_index));
@@ -157,29 +168,33 @@ impl BatchSelector {
             verdict(BatchConflictReason::IncompleteImpact.name(), -1);
             return false;
         }
-        let mut conflict: Option<(BatchConflictReason, usize)> = None;
-        for (k, selected) in admission.impacts.iter().enumerate() {
-            if let Some(reason) = hard_conflict(selected, &candidate.impact) {
-                conflict = Some((reason, k));
-                break;
-            }
-        }
-        if conflict.is_none() {
-            for (k, selected) in admission.impacts.iter().enumerate() {
-                if depends_on(&candidate.impact, selected) {
-                    conflict = Some((BatchConflictReason::ForwardDependency, k));
-                    break;
-                }
-            }
-        }
-        if let Some((reason, k)) = conflict {
+        let impact = &candidate.impact;
+        let conflict = if shares_any(&impact.write_instances, &admission.write_instances) {
+            Some(BatchConflictReason::WriteInstance)
+        } else if shares_any(&impact.write_nets, &admission.write_nets) {
+            Some(BatchConflictReason::WriteNet)
+        } else if shares_any(&impact.reconnect_pins, &admission.reconnect_pins) {
+            Some(BatchConflictReason::ReconnectPin)
+        } else if shares_any(&impact.reconnect_instances, &admission.write_instances) || shares_any(&impact.write_instances, &admission.reconnect_instances) {
+            Some(BatchConflictReason::WriteReconnectInstance)
+        } else if shares_any(&impact.timing_dependency_instances, &admission.timing_effect_instances) || shares_any(&impact.timing_dependency_nets, &admission.timing_effect_nets) {
+            Some(BatchConflictReason::ForwardDependency)
+        } else {
+            None
+        };
+        if let Some(reason) = conflict {
             selection.stats.deferred[reason as usize] += 1;
-            verdict(reason.name(), k as i64);
+            verdict(reason.name(), -1);
             return false;
         }
         verdict("admitted", -1);
         selection.evaluation_indices.push(candidate.evaluation_index);
-        admission.impacts.push(&candidate.impact);
+        admission.write_instances.extend(impact.write_instances.iter().cloned());
+        admission.write_nets.extend(impact.write_nets.iter().cloned());
+        admission.reconnect_pins.extend(impact.reconnect_pins.iter().cloned());
+        admission.reconnect_instances.extend(impact.reconnect_instances.iter().cloned());
+        admission.timing_effect_instances.extend(impact.timing_effect_instances.iter().cloned());
+        admission.timing_effect_nets.extend(impact.timing_effect_nets.iter().cloned());
         admission.taken[position] = true;
         selection.stats.capture_cells += i32::from(candidate.is_capture_cell);
         true
@@ -199,7 +214,7 @@ impl BatchSelector {
     /// `fillWorstReserve`: the ranked candidates re-sorted by endpoint slack, ascending
     /// (`stable_sort`), admitted in that order until the reserve is full or an endpoint is at or
     /// above the slack margin; only an admitted one counts toward the reserve.
-    fn fill_worst_reserve<'c>(&self, candidates: &'c [BatchCandidate], ranked: &[usize], reserve: i32, admission: &mut Admission<'c>, trace: &mut String) {
+    fn fill_worst_reserve(&self, candidates: &[BatchCandidate], ranked: &[usize], reserve: i32, admission: &mut Admission, trace: &mut String) {
         if reserve <= 0 {
             return;
         }
@@ -224,7 +239,7 @@ impl BatchSelector {
     /// else that one candidate is skipped. The capture-cell moves follow the path-driver moves
     /// (a stable partition of the ranking), and the score floor's best score is the first tier's:
     /// the path-driver moves' when there are any.
-    fn fill_by_score<'c>(&self, candidates: &'c [BatchCandidate], ranked: &[usize], batch_cap: i32, admission: &mut Admission<'c>, trace: &mut String) {
+    fn fill_by_score(&self, candidates: &[BatchCandidate], ranked: &[usize], batch_cap: i32, admission: &mut Admission, trace: &mut String) {
         let ranked = &capture_cells_last(candidates, ranked);
         let mut best_local_score = 0.0f32;
         let mut local_score_ordered = true;
@@ -298,30 +313,6 @@ fn order_by_score(candidates: &[BatchCandidate], selection: &mut BatchSelection)
     selection.evaluation_indices.sort_by(|l, r| descending(score_of[l], score_of[r]));
 }
 
-/// `hardConflict`: the first write or reconnect conflict between a member and a candidate, in this
-/// order: a shared written instance, a shared written net, a shared reconnected pin, an instance
-/// one writes that the other reconnects (either way).
-fn hard_conflict(selected: &MoveImpact, candidate: &MoveImpact) -> Option<BatchConflictReason> {
-    if intersects(&selected.write_instances, &candidate.write_instances) {
-        return Some(BatchConflictReason::WriteInstance);
-    }
-    if intersects(&selected.write_nets, &candidate.write_nets) {
-        return Some(BatchConflictReason::WriteNet);
-    }
-    if intersects(&selected.reconnect_pins, &candidate.reconnect_pins) {
-        return Some(BatchConflictReason::ReconnectPin);
-    }
-    if intersects(&selected.write_instances, &candidate.reconnect_instances) || intersects(&candidate.write_instances, &selected.reconnect_instances) {
-        return Some(BatchConflictReason::WriteReconnectInstance);
-    }
-    None
-}
-
-/// `dependsOn`: the candidate's estimate read timing (instances or nets) that the member changes.
-fn depends_on(candidate: &MoveImpact, selected: &MoveImpact) -> bool {
-    intersects(&selected.timing_effect_instances, &candidate.timing_dependency_instances) || intersects(&selected.timing_effect_nets, &candidate.timing_dependency_nets)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,17 +372,19 @@ mod tests {
         assert_eq!(s.stats.capture_cells, 2);
     }
 
-    // hardConflict: the reasons in order (write instance, write net, reconnect pin, write vs
-    // reconnect instance either way), against the first member in admission order that
-    // conflicts; an incomplete impact is deferred before any check.
+    // admit (OpenROAD #12180, 50b7821, the conflicts indexed per object): a candidate is checked
+    // against the objects of ALL members pooled, kind by kind in a fixed order (written instance,
+    // written net, reconnected pin, written/reconnected instance either way), so it reports the
+    // first KIND any member conflicts by, not the first conflicting member's own first reason;
+    // an incomplete impact is deferred before any check.
     #[test]
-    fn a_hard_conflict_defers_with_the_first_reason_of_the_first_conflicting_member() {
+    fn a_hard_conflict_defers_with_the_first_kind_in_check_order_over_all_members() {
         let cs = vec![
             cand(0, 9.0, -1.0, impact(&["a"], &["n1"], &[], &[], &[], &[])),
             cand(1, 8.0, -1.0, impact(&["b"], &["n2"], &["p"], &["r"], &[], &[])),
-            // Shares n2 with the second member and the instance a with the first: the first
-            // member wins, with its own first reason (write_instance).
-            cand(2, 7.0, -1.0, impact(&["a"], &["n2"], &[], &[], &[], &[])),
+            // Shares n1 with the FIRST member and the instance b with the SECOND: write_instance
+            // (was write_net, the first member's reason).
+            cand(2, 7.0, -1.0, impact(&["b"], &["n1"], &[], &[], &[], &[])),
             cand(3, 6.0, -1.0, impact(&["c"], &["n2"], &["p"], &[], &[], &[])),
             cand(4, 5.0, -1.0, impact(&["d"], &[], &["p"], &[], &[], &[])),
             // Writes r, which the second member reconnects.
@@ -404,7 +397,7 @@ mod tests {
         let s = selector(0.0, 0).select(&cs, 64, false, &mut t);
         assert_eq!(s.evaluation_indices, [0, 1]);
         assert_eq!(s.stats.deferred, [1, 1, 1, 1, 2, 0]);
-        assert!(t.contains("VYGP|badm|2|write_instance|at=0\nVYGP|badm|3|write_net|at=1\nVYGP|badm|4|reconnect_pin|at=1\nVYGP|badm|5|write_reconnect_instance|at=1\nVYGP|badm|6|write_reconnect_instance|at=1\nVYGP|badm|7|incomplete_impact|at=-1\n"), "{t}");
+        assert!(t.contains("VYGP|badm|2|write_instance|at=-1\nVYGP|badm|3|write_net|at=-1\nVYGP|badm|4|reconnect_pin|at=-1\nVYGP|badm|5|write_reconnect_instance|at=-1\nVYGP|badm|6|write_reconnect_instance|at=-1\nVYGP|badm|7|incomplete_impact|at=-1\n"), "{t}");
     }
 
     // admit: with no hard conflict, a candidate whose estimate read an instance or net a member
@@ -424,7 +417,7 @@ mod tests {
         // 3 changes what 0 read: admitted. 2 read what 1 changes: deferred.
         assert_eq!(s.evaluation_indices, [0, 1, 3]);
         assert_eq!(reason_count(&s, BatchConflictReason::ForwardDependency), 1);
-        assert!(t.contains("VYGP|badm|2|forward_dependency|at=1\n"), "{t}");
+        assert!(t.contains("VYGP|badm|2|forward_dependency|at=-1\n"), "{t}");
     }
 
     // fillByScore: at the cap the rest of the ranked list is batch limited (counted from the
