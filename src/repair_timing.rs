@@ -140,7 +140,8 @@ impl Move {
             "vt_swap" => Move::VtSwap,
             "reroute" => Move::Reroute,
             "buffer_to_inverters" => Move::BufferToInverters,
-            _ => return Err(format!("Invalid move type: {w}")),
+            // `moveTypeFromString` (OpenROAD #12418): the reference's error, for Tcl and Python alike
+            _ => return Err(format!("[ERROR RSZ-3282] -sequence: Invalid move type: {w}.")),
         })
     }
 }
@@ -839,6 +840,16 @@ mod tests {
         let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(p(&["-setup", "-libraries"]).unwrap_err(), "STA-0560: repair_timing -libraries missing value.");
         assert!(p(&["-setup", "-libraries", "lib"]).is_ok());
+    }
+
+    /// Rule (`moveTypeFromString`, OpenROAD #12418 at the b6cfa691 pin): an unknown `-sequence`
+    /// word is `[ERROR RSZ-3282] -sequence: Invalid move type: <word>.` (it was an uncoded
+    /// exception), the word as given.
+    #[test]
+    fn an_unknown_sequence_word_is_rsz_3282() {
+        assert_eq!(parse_move_sequence("sizeup,bogus").unwrap_err(), "[ERROR RSZ-3282] -sequence: Invalid move type: bogus.");
+        let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(p(&["-setup", "-sequence", "Bogus"]).unwrap_err(), "[ERROR RSZ-3282] -sequence: Invalid move type: Bogus.");
     }
 
     /// `moveTypeFromString` (upstream 94811999d3): `sizedown` is SizeDownFanout, as `size_down` and
