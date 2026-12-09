@@ -1377,12 +1377,6 @@ pub fn reference_period(sdc: &vyges_sta::sdc::Sdc, initial_wns: f32) -> f32 {
 impl Repair<'_, '_> {
     /// `Optimizer::run` for the policy: `start`, then `iterate` until converged, then `finish`.
     pub(super) fn parallel_eval_policy(&mut self, marker: char) -> Result<(), Stop> {
-        // OpenROAD #12554 (77a4931be5): with VtSwapMt in the sequence the batches also evaluate
-        // the capture flip-flops of the scanned endpoints (`collectCaptureCellTargets`). Not
-        // modelled: refused.
-        if self.pe_move_enabled(Move::VtSwap) && !pe_12554_probe() {
-            return Err(Stop::refused("RSZ-ABSENT", "PARALLEL_EVAL with VT swap: the capture flip-flop targets of OpenROAD #12554 are not modelled (-skip_vt_swap runs)".into()));
-        }
         let mut pe = self.pe_start(marker)?;
         while !pe.converged {
             self.pe_iterate(&mut pe)?;
@@ -4941,18 +4935,6 @@ fn pe_prepare_estimator_context(target: &mut Target, gs: &[vyges_sta::graph::Gra
     }
 }
 
-/// Whether the moves' use of the sequential estimator is the b6cfa691 pin's (OpenROAD #12554):
-/// not yet — the estimator is, the VtSwapMt and SizeUpMt scoring on it is not — so a flip-flop
-/// target is refused.
-const SEQUENTIAL_ESTIMATOR_AT_PIN: bool = false;
-
-/// A correlation probe (`VYGES_RSZ_PE_12554_PROBE` set): the #12554 refusals are lifted so the
-/// decision trace can be compared with the reference's up to the first rule not yet ported, which
-/// still refuses.
-fn pe_12554_probe() -> bool {
-    std::env::var_os("VYGES_RSZ_PE_12554_PROBE").is_some_and(|v| !v.is_empty())
-}
-
 /// `prepareSequentialEstimator`: once — a capture-cell target always, a path-driver target with a
 /// context — `SequentialTimingEstimator::prepare` with the side slack rules (a capture-cell
 /// target's from the worst slack and the config, a path-driver target's from its context) at the
@@ -4993,11 +4975,6 @@ fn pe_prepare_sequential_estimator(target: &mut Target, gs: &[vyges_sta::graph::
         Err(reject) => format!("VYGP|sprep|{}|kind=none|cap={}|reject={}\n", target.driver_pin, u8::from(target.capture_cell), reject.name()),
         Ok(e) => {
             let lines = pe_sequential_lines(&target.driver_pin, &e, ctx.libs);
-            // OpenROAD #12554 also changed how SizeUpMt and VtSwapMt use the estimator; until
-            // that is ported a flip-flop target is refused.
-            if !SEQUENTIAL_ESTIMATOR_AT_PIN && !pe_12554_probe() {
-                return Err(Stop::refused("RSZ-ABSENT", format!("PARALLEL_EVAL flip-flop target {}: the moves' use of the sequential timing estimator of OpenROAD #12554 is not modelled", target.inst)));
-            }
             target.sequential_estimator = Some(e);
             lines
         }
