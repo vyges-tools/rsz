@@ -3486,7 +3486,7 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
         // Under a path group only LEGACY, LAST_GASP and CRIT_VT_SWAP (`findGroupFanout`) read the
         // group as the reference's do, through the collector alone; each other policy reads the
         // timer's own worst and total slacks in places.
-        if ctx.path_group.is_some() && !matches!(name.as_str(), "LEGACY" | "LAST_GASP" | "CRIT_VT_SWAP" | "PARALLEL_EVAL") {
+        if ctx.path_group.is_some() && !matches!(name.as_str(), "LEGACY" | "LAST_GASP" | "CRIT_VT_SWAP" | "CAPTURE_VT_SWAP" | "PARALLEL_EVAL") {
             return Err(Stop::refused("RSZ-ABSENT", format!("repair_timing -path_group with the {name} phase: not modelled")));
         }
         // `makePolicyForPhase`: a name it does not know errors as the loop reaches it — after the
@@ -3522,7 +3522,9 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
                 }
             }
             // `SetupCritVtSwapPolicy`: nothing to do when skipped or with one VT category.
-            "CRIT_VT_SWAP" => r.crit_vt_swap_phase()?,
+            "CRIT_VT_SWAP" => r.crit_vt_swap_phase(false)?,
+            // OpenROAD #12230: the same policy, capture registers only.
+            "CAPTURE_VT_SWAP" => r.crit_vt_swap_phase(true)?,
             "PARALLEL_EVAL" => r.parallel_eval_policy(marker)?,
             other => return Err(Stop::refused("RSZ-ABSENT", format!("repair_timing -phases: {other} is not modelled"))),
         }

@@ -484,8 +484,7 @@ pub fn preamble(seq: &[Move], violating: usize, repair_tns_end_percent: f64, pha
 
 /// The phase names `Optimizer::makePolicyForPhase` knows, as its errors list them (upstream
 /// 32b4e4d06d7 added the experimental PARALLEL_EVAL, listed last with its tag; OpenROAD #12230 /
-/// #12554 CAPTURE_VT_SWAP, a `SetupCritVtSwapPolicy` swapping only capture registers — known,
-/// its preamble modelled, its swaps not).
+/// #12554 CAPTURE_VT_SWAP, a `SetupCritVtSwapPolicy` swapping only capture registers).
 const VALID_PHASES: &str = "LEGACY, WNS, WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, LAST_GASP, CRIT_VT_SWAP, CAPTURE_VT_SWAP, REROUTE, GLOBAL_SIZING, PARALLEL_EVAL (experimental)";
 
 /// What `Optimizer::run` does with a `-phases` / `-policy` list, as far as it is modelled.
@@ -527,7 +526,7 @@ pub fn phase_names(phases: Option<&str>) -> Vec<String> {
 pub fn phases_modelled(phases: &str) -> bool {
     for n in phase_names(Some(phases)) {
         match n.as_str() {
-            "LEGACY" | "WNS" | "WNS_PATH" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "REROUTE" => {}
+            "LEGACY" | "WNS" | "WNS_PATH" | "TNS" | "ENDPOINT_FANIN" | "STARTPOINT_FANOUT" | "LAST_GASP" | "CRIT_VT_SWAP" | "CAPTURE_VT_SWAP" | "REROUTE" => {}
             known if is_phase_name(known) => return false,
             _ => return true,
         }
