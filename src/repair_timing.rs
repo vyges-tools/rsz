@@ -90,6 +90,11 @@ pub struct Args {
     /// `findResizeSlacks`, which installs `placed_net_`), so `okToBufferNet` turns away a net the
     /// placer does not place (`Resizer::isPlacedNet`, upstream f60847a4c5).
     pub placed_nets: bool,
+    /// `-repair_power` (OpenROAD #12180): the command also runs repair_power after setup and
+    /// hold; alone, it runs repair_power only.
+    pub repair_power: bool,
+    /// `-vt_budget {lib_cells percent ...}`: the Tcl list as given (`rsz::parse_vt_budget`).
+    pub vt_budget: Option<String>,
 }
 
 /// `MoveType`, by the name `moveName` prints.
@@ -198,6 +203,8 @@ impl Args {
             libraries_given: false,
             sta_levels: None,
             placed_nets: false,
+            repair_power: false,
+            vt_budget: None,
         };
         let mut i = 0;
         // `-phases`, `-policy` and `-policies` are one option under three names; the reference
@@ -211,6 +218,11 @@ impl Args {
             let value = |i: usize| args.get(i + 1).cloned().ok_or_else(|| format!("repair_timing {f} needs a value"));
             match f {
                 "-setup" => a.setup = true,
+                "-repair_power" => a.repair_power = true,
+                "-vt_budget" => {
+                    a.vt_budget = Some(value(i)?);
+                    i += 1;
+                }
                 "-hold" => a.hold = true,
                 "-setup_margin" => {
                     a.setup_margin = value(i)?.parse().map_err(|_| "repair_timing -setup_margin: not a number".to_string())?;
@@ -324,7 +336,9 @@ impl Args {
         if phase_aliases.len() > 1 {
             return Err("RSZ-0222: specify at most one of -phases / -policy / -policies".into());
         }
-        if !a.setup && !a.hold {
+        // `proc repair_timing` (OpenROAD #12180): without -setup, -hold or -repair_power, both
+        // setup and hold; -repair_power alone runs neither.
+        if !a.setup && !a.hold && !a.repair_power {
             a.setup = true;
             a.hold = true;
         }
@@ -349,6 +363,20 @@ pub const PATH_GROUP_NAMES: [&str; 5] = ["reg2reg", "in2reg", "reg2out", "in2out
 /// first line, before the path group's.
 pub fn libraries_warning(a: &Args) -> Option<String> {
     a.libraries_given.then(|| "[WARNING RSZ-0063] -libraries is deprecated and its value is ignored.".to_string())
+}
+
+/// `proc repair_timing` after the path group and the effort/profile warnings (OpenROAD #12180):
+/// `-recover_power` with `-repair_power` is RSZ-3273, an error before any work; else
+/// `-vt_budget` without `-repair_power` warns RSZ-3274 and is ignored. `Err` is the error's code
+/// and line.
+pub fn repair_power_arg_lines(a: &Args) -> Result<Vec<String>, (&'static str, String)> {
+    if a.recover_power && a.repair_power {
+        return Err(("RSZ-3273", "[ERROR RSZ-3273] -recover_power and -repair_power cannot be used together.".into()));
+    }
+    if a.vt_budget.is_some() && !a.repair_power {
+        return Ok(vec!["[WARNING RSZ-3274] -vt_budget has no effect without -repair_power.".into()]);
+    }
+    Ok(Vec::new())
 }
 
 /// `resolvePathGroupName` at the b6cfa691 pin (OpenROAD #12376): a name `findPathGroupType`
@@ -878,6 +906,25 @@ mod tests {
         let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         assert_eq!(libraries_warning(&p(&["-setup", "-libraries", "lib"])).as_deref(), Some("[WARNING RSZ-0063] -libraries is deprecated and its value is ignored."));
         assert_eq!(libraries_warning(&p(&["-setup"])), None);
+    }
+
+    /// Upstream rule (`proc repair_timing`, OpenROAD #12180): `-repair_power` alone runs neither
+    /// setup nor hold; with `-recover_power` it is RSZ-3273; `-vt_budget` without it warns
+    /// RSZ-3274 and the setup and hold defaults stand.
+    #[test]
+    fn repair_power_flags_select_the_runs_and_their_diagnostics() {
+        let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let a = p(&["-repair_power", "-vt_budget", "*_SL 3"]);
+        assert!(a.repair_power && !a.setup && !a.hold);
+        assert_eq!(a.vt_budget.as_deref(), Some("*_SL 3"));
+        assert_eq!(repair_power_arg_lines(&a), Ok(Vec::new()));
+        let e = repair_power_arg_lines(&p(&["-recover_power", "10", "-repair_power"])).unwrap_err();
+        assert_eq!(e.1, "[ERROR RSZ-3273] -recover_power and -repair_power cannot be used together.");
+        let a = p(&["-setup", "-vt_budget", "*_SL 3"]);
+        assert!(a.setup && !a.hold && !a.repair_power);
+        assert_eq!(repair_power_arg_lines(&a).unwrap(), ["[WARNING RSZ-3274] -vt_budget has no effect without -repair_power."]);
+        let a = p(&["-vt_budget", "x 1"]);
+        assert!(a.setup && a.hold);
     }
 
     /// Rule (`moveTypeFromString`, OpenROAD #12418 at the b6cfa691 pin): an unknown `-sequence`

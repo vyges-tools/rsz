@@ -231,6 +231,20 @@ pub fn repair_tie_fanout(db: &mut Db, libs: &Libs, args: &[String], block_inited
 }
 
 /// `PatternMatch` without regexp: `*` matches any run of characters, `?` any one; the rest exactly.
+/// `get_lib_cells1` over every library (`find_liberty_cells_matching`), a pattern without a
+/// library part: each library's cells the pattern matches, libraries in read order. A
+/// library-qualified pattern (`lib/cell`) matches nothing here.
+pub fn lib_cells_matching(libs: &[vyges_sta::liberty::Library], pattern: &str) -> Vec<String> {
+    if pattern.contains('/') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for l in libs {
+        out.extend(l.cells.keys().filter(|c| glob_match(pattern, c)).cloned());
+    }
+    out
+}
+
 pub fn glob_match(pat: &str, s: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
@@ -971,6 +985,20 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
             }
             // `remove_buffers [insts]` (`Resizer::removeBuffers`): no timing, only `initBlock`; the
             // SDC's `isConstrained` keeps a buffer whose pins it names.
+            // `repair_power` (OpenROAD #12180): its arguments are read as the reference's proc
+            // reads them; the run itself (PowerParallelEvalPolicy) is not modelled.
+            "repair_power" => {
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "-setup_margin" | "-hold_margin" | "-vt_budget" if i + 1 < args.len() => i += 1,
+                        "-verbose" => {}
+                        other => return Err(format!("repair_power {other}: not modelled")),
+                    }
+                    i += 1;
+                }
+                return Err("repair_power (PowerParallelEvalPolicy): not modelled".into());
+            }
             "remove_buffers" => {
                 if estimated || gr_estimated {
                     return Err("remove_buffers after estimate_parasitics: not modelled (the incremental parasitics update)".into());
@@ -1520,6 +1548,32 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 let mut path_group: Option<&str> = path_group;
                 if !hold_part {
                     timing_runs.prefix = rt::libraries_warning(&a).into_iter().chain(path_group_lines).collect();
+                    // `-recover_power` with `-repair_power` (RSZ-3273) ends the command; a
+                    // `-vt_budget` without `-repair_power` warns (RSZ-3274), OpenROAD #12180.
+                    match rt::repair_power_arg_lines(&a) {
+                        Ok(lines) => timing_runs.prefix.extend(lines),
+                        Err((code, line)) => {
+                            timing_runs.push(json!({ "lines": [line], "endpoints": 0, "violating_endpoints": 0, "resized": 0, "removed": 0, "inserted": 0, "error": code }));
+                            break;
+                        }
+                    }
+                }
+                if a.repair_power {
+                    // `rsz::parse_vt_budget` (OpenROAD #12180): its warnings, or its error ending
+                    // the command.
+                    if let Some(v) = a.vt_budget.as_deref() {
+                        if v.contains('/') {
+                            return Err("repair_timing -vt_budget with a library-qualified cell pattern: not modelled".into());
+                        }
+                        match crate::repair_power::parse_vt_budget(v, &|p| lib_cells_matching(&libs.libs, p)) {
+                            Ok((_, lines)) => timing_runs.prefix.extend(lines),
+                            Err((code, lines)) => {
+                                timing_runs.push(json!({ "lines": lines, "endpoints": 0, "violating_endpoints": 0, "resized": 0, "removed": 0, "inserted": 0, "error": code }));
+                                break;
+                            }
+                        }
+                    }
+                    return Err("repair_timing -repair_power (repair_power, PowerParallelEvalPolicy): not modelled".into());
                 }
                 // `-recover_power` dispatches to `rsz::recover_power` in place of setup and hold:
                 // -phases, -sequence and the setup flags never reach it.
