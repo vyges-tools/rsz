@@ -72,8 +72,6 @@ pub struct CliDesign<'a> {
     pub sdc_pins: BTreeSet<String>,
     /// The edits as the incremental timer receives them.
     pub timer: TimerLog,
-    /// Per instance, the cell its output-to-output edges carry after equivalent-arcs swaps.
-    pub stale_out_arcs: BTreeMap<String, String>,
     /// The global router alive across the repair, when the parasitics are global-route ones.
     pub gr: Option<GrLive>,
     /// The detailed placer's grid without a router (`initMacrosAndGrid` under `shouldLegalize`
@@ -808,7 +806,6 @@ impl<'a> CliDesign<'a> {
             sdc_nets: BTreeSet::new(),
             sdc_pins: BTreeSet::new(),
             timer: TimerLog::default(),
-            stale_out_arcs: BTreeMap::new(),
             gr: None,
             legal_grid: None,
             gr_error: None,
@@ -1988,19 +1985,10 @@ impl vyges_rsz::design::Design for CliDesign<'_> {
     /// pin of the instance (not a tristate one).
     fn swap_master(&mut self, inst: &str, cell: &str) -> Result<(), String> {
         let _p = crate::prof::Span::new(6);
-        // `Sta::replaceCell`: with equivalent arcs, `replaceEquivCellBefore` swaps the arc sets of
-        // the edges leaving the INPUT pins only — an output-to-output edge keeps the cell it was
-        // made with (the first one, across further equivalent swaps); otherwise the instance's
-        // edges are made anew from the new cell.
-        let from = vyges_rsz::design::Design::inst_slot(self, inst).map(|k| self.netlist.insts[k].1.clone());
-        if let Some(from) = from {
-            let equiv = matches!((self.libs.link_cell(&from), self.libs.link_cell(cell)), (Some(a), Some(b)) if vyges_sta::incr::equiv_cells_arcs(a, b));
-            if equiv {
-                self.stale_out_arcs.entry(inst.to_string()).or_insert(from);
-            } else {
-                self.stale_out_arcs.remove(inst);
-            }
-        }
+        // `Sta::replaceCell` (OpenSTA 77cc7e18): with equivalent arcs, `replaceEquivCellBefore`
+        // gives the edges leaving EVERY pin of the instance, an output's too, the new cell's arc
+        // sets — a half adder's CON -> SN times on the new cell, as a fresh build does; otherwise
+        // the instance's edges are made anew from the new cell. No edge keeps an old cell.
         let old = self.db.inst_master(inst);
         if !self.db.swap_master(inst, cell).map_err(|e| e.to_string())? {
             return Err(format!("swapMaster {inst} -> {cell} failed"));
@@ -2057,10 +2045,6 @@ impl vyges_rsz::design::Design for CliDesign<'_> {
 
     fn inst_location(&self, inst: &str) -> (i32, i32) {
         self.db.inst_location(inst)
-    }
-
-    fn stale_out_arcs(&self) -> Option<&BTreeMap<String, String>> {
-        Some(&self.stale_out_arcs)
     }
 
     fn pin_location(&self, pin: &str) -> (i32, i32) {
@@ -2925,6 +2909,39 @@ pub fn buffer_removal_keeps_output_net(in_net_has_port: bool, out_net_has_port: 
 #[cfg(test)]
 mod swap_master_tests {
     use std::path::Path;
+
+    /// Upstream rule (OpenSTA 77cc7e18, `Sta::replaceEquivCellBefore`): an equivalent-arcs swap
+    /// re-points the arc sets of the edges out of the output pins as well as the inputs, so after
+    /// `swapMaster` no edge of the instance is left on the cell it replaced. Before it an
+    /// output-to-output edge (a half adder's CON -> SN) kept the old cell. Witness: OpenROAD
+    /// repair_setup_parallel_eval_default_sequence, whose LVT half adders' SN timed on the RVT
+    /// table after iteration 0 (a 2.3 ps worse launch slack than the reference's).
+    #[test]
+    fn an_equivalent_swap_leaves_no_edge_on_the_old_cell() {
+        use vyges_rsz::design::Design;
+        let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/long_wire");
+        let dir = std::env::temp_dir().join(format!("vyges-rsz-equiv-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN eq ;\nUNITS DISTANCE MICRONS 2000 ;\n\
+DIEAREA ( 0 0 ) ( 200000 28000 ) ;\nROW ROW_0 core 0 0 N DO 500 BY 1 STEP 400 0 ;\nCOMPONENTS 2 ;\n\
+    - b1 BUF_X1 + PLACED ( 20000 0 ) N ;\n    - b2 BUF_X1 + PLACED ( 40000 0 ) N ;\nEND COMPONENTS\n\
+PINS 1 ;\n    - in1 + NET in1 + DIRECTION INPUT + USE SIGNAL\n      + LAYER M1 ( -100 -100 ) ( 100 100 ) + PLACED ( 200 1400 ) N ;\nEND PINS\n\
+NETS 2 ;\n    - in1 ( PIN in1 ) ( b1 A ) + USE SIGNAL ;\n    - n1 ( b1 Z ) ( b2 A ) + USE SIGNAL ;\nEND NETS\nEND DESIGN\n";
+        std::fs::write(dir.join("d.def"), def).unwrap();
+        let mut db = vyges_opendb::Db::new();
+        db.read_lef(ex.join("cells.lef").to_str().unwrap()).unwrap();
+        db.read_def(dir.join("d.def").to_str().unwrap(), "default").unwrap();
+        let text = std::fs::read_to_string(ex.join("cells.lib")).unwrap();
+        let libs = crate::preamble::Libs { libs: vec![vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()], ..Default::default() };
+        let (a, b) = (libs.link_cell("BUF_X1").unwrap(), libs.link_cell("BUF_X2").unwrap());
+        assert!(vyges_sta::incr::equiv_cells_arcs(a, b), "the swap is an equivalent-arcs one");
+        let netlist = vyges_grt::timer::netlist(&db);
+        let (rc, liberty) = (vyges_est::rc::Rc::default(), vyges_est::liberty::LibertyClocks::default());
+        let mut design = super::CliDesign::new(&mut db, &rc, &liberty, &libs, &[], netlist, crate::scene_parasitics::SceneParasitics::default(), crate::timing::NetInfo::default());
+        design.swap_master("b1", "BUF_X2").unwrap();
+        assert!(design.stale_out_arcs().is_none_or(|m| m.is_empty()), "an edge kept the old cell: {:?}", design.stale_out_arcs());
+    }
 
     /// Upstream rule (`dbInst::swapMaster` at 4155ac3): a swap between masters whose terminals
     /// match by name remaps each terminal's master index and re-sorts the instance's terminal

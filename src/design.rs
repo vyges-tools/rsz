@@ -116,6 +116,8 @@ pub trait Design {
     fn swap_master(&mut self, inst: &str, cell: &str) -> Result<(), String>;
     /// Per instance, the cell whose arc sets its output-to-output edges still carry after
     /// equivalent-arcs replacements ([`vyges_sta::graph::Graph::stale_out_arcs`]); none by default.
+    /// Since OpenSTA 77cc7e18 an equivalent swap re-points those edges too, so a design that
+    /// follows the reference reports none.
     fn stale_out_arcs(&self) -> Option<&std::collections::BTreeMap<String, String>> {
         None
     }
