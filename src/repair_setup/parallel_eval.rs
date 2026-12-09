@@ -592,10 +592,19 @@ impl<'a> ImpactNames<'a> {
     }
 }
 
-/// `MoveCandidate::impact`: none without an estimator context; else the instance and net of each
-/// path stage's driver are timing dependencies, each once.
+/// `MoveCandidate::impact`: a capture-cell target depends on its endpoint's data net and on the
+/// instances driving it (a top-level port none), as a path move depends on its fanin stage, so
+/// the selector defers it behind a batch member that changes them (OpenROAD #12554). Then, with
+/// an estimator context, the instance and net of each path stage's driver; each once.
 fn move_candidate_impact(target: &Target, names: &ImpactNames<'_>) -> MoveImpact {
     let mut impact = MoveImpact::default();
+    if target.capture_cell {
+        // The netlist is flat: the pin's net is the flat net a hierarchical pin adds as well.
+        append_unique(&mut impact.timing_dependency_nets, names.net(&target.endpoint_pin));
+        for inst in &target.capture_driver_insts {
+            append_unique(&mut impact.timing_dependency_instances, Some(inst.clone()));
+        }
+    }
     let Some(context) = &target.estimator_context else { return impact };
     for stage in &context.path_stages {
         if stage.driver_pin.is_empty() {
@@ -6050,6 +6059,33 @@ mod tests {
         assert!(!i.complete);
         assert_eq!(i.timing_dependency_instances, [TOP_INSTANCE, "d", "u"]);
         assert_eq!(i.timing_dependency_nets, ["n_in", "n_d", "n_u"]);
+    }
+
+    /// Rule (`MoveCandidate::impact`, OpenROAD #12554): a capture-cell target's estimate reads its
+    /// endpoint's data net and the instances driving it, so both are timing dependencies; a
+    /// driving port adds no instance. A second capture swap on a load of the same net then
+    /// waits behind the first (repair_setup_parallel_eval_vt_max_cap_hier: v/ff and u/ff share
+    /// `shared`, so u/ff is deferred, forward_dependency).
+    #[test]
+    fn a_capture_cell_depends_on_its_data_net_and_its_drivers() {
+        let (nl, pins) = impact_netlist();
+        let names = ImpactNames::new(&nl, &pins);
+        let mut t = target_at(1);
+        (t.capture_cell, t.endpoint_pin, t.capture_driver_insts) = (true, "u/A".into(), vec!["d".into()]);
+        let i = move_candidate_impact(&t, &names);
+        assert_eq!((i.timing_dependency_nets.as_slice(), i.timing_dependency_instances.as_slice()), (["n_d".to_string()].as_slice(), ["d".to_string()].as_slice()));
+        (t.endpoint_pin, t.capture_driver_insts) = ("d/A".into(), vec![]);
+        let i = move_candidate_impact(&t, &names);
+        assert_eq!((i.timing_dependency_nets.as_slice(), i.timing_dependency_instances.len()), (["n_in".to_string()].as_slice(), 0));
+        // the path-driver view of the same pin depends on nothing without a context
+        t.capture_cell = false;
+        assert_eq!(move_candidate_impact(&t, &names), MoveImpact::default());
+        // a swap of d (its pins' nets in the effect cone) changes what a capture swap on u/A read
+        t.capture_cell = true;
+        (t.endpoint_pin, t.capture_driver_insts) = ("u/A".into(), vec!["d".into()]);
+        let first = cell_swap_impact(&target_at(1), &names, "d");
+        let capture = cell_swap_impact(&t, &names, "u");
+        assert!(first.timing_effect_nets.iter().any(|n| capture.timing_dependency_nets.contains(n)));
     }
 
     // MoveCandidate::cellSwapImpact: the base impact, complete; the instance written and in the
