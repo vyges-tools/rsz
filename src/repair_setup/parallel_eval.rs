@@ -2123,10 +2123,14 @@ impl Repair<'_, '_> {
     /// capacitance and max slew at the loads the batch has left (OpenROAD #12554).
     fn pe_replacement_keeps_limits(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
         let flip_flop = target.sequential_estimator.is_some();
-        if !self.pe_replacement_preserves_max_cap(target, replacement)? {
+        let trace = |verdict: &str| pe_trace(&format!("VYGP|limits|{}|{replacement}|ff={}|{verdict}\n", target.inst, u8::from(flip_flop)));
+        if !self.pe_replacement_preserves_max_cap(target, replacement, flip_flop)? {
+            trace("maxcap=0");
             return Ok(false);
         }
-        Ok(!flip_flop || self.pe_replacement_keeps_output_limits(target, replacement)?)
+        let keeps = !flip_flop || self.pe_replacement_keeps_output_limits(target, replacement)?;
+        trace(if keeps { "maxcap=1|out=1" } else { "maxcap=1|out=0" });
+        Ok(keeps)
     }
 
     /// Whether an earlier move of the batch edited a net on one of the instance's pins.
@@ -2146,6 +2150,9 @@ impl Repair<'_, '_> {
         }
         let ctx = self.ctx;
         let (inst, cell) = (target.inst.clone(), target.cell.clone());
+        for net in pe_instance_nets(self.design.as_design().netlist(), ctx.libs, &inst, &cell, |p| p.direction.drives()) {
+            self.design.ensure_wire_parasitic(&net).map_err(|e| Stop::error("RSZ-EST", e))?;
+        }
         let edits = self.design.take_timer_edits();
         let design = self.design.as_design();
         super::timed_all(ctx, design, &mut self.timer, edits, |gs, ss, cs| {
@@ -2164,16 +2171,22 @@ impl Repair<'_, '_> {
     /// driver's `maxCapIncrease` (`checkCapacitance` over the scenes now). While no earlier move
     /// of the batch edited one of the instance's fanin nets, nothing it reads changed since
     /// `prepareInputCapBudgets`, whose stricter budgets the candidate already passed: true. Else
-    /// the timer is asked on the edits so far (the reference's never rejects in the corpus: the
-    /// reject branch is unwitnessed). The timer holds every edited net's wires estimated again;
-    /// the reference does that first (`estimate_wires`) for a flip-flop target only, and for any
-    /// other reads a net a swap invalidated at its pin capacitances: not modelled.
-    fn pe_replacement_preserves_max_cap(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
+    /// the timer is asked on the edits so far. An edited net's parasitics are dropped until the
+    /// next update, so the timer reads it at its pin capacitances; with `estimate_wires` (a
+    /// flip-flop target, OpenROAD #12554) the nets of the inputs whose capacitance grows are
+    /// estimated again first (`ensureWireParasitic` on their drivers).
+    fn pe_replacement_preserves_max_cap(&mut self, target: &Target, replacement: &str, estimate_wires: bool) -> Result<bool, Stop> {
         if !self.pe_instance_net_edited(&target.inst) {
             return Ok(true);
         }
         let ctx = self.ctx;
         let (Some(current), Some(rep)) = (ctx.libs.link_cell(&target.cell), ctx.libs.link_cell(replacement)) else { return Ok(true) };
+        if estimate_wires {
+            let grows = |p: &vyges_sta::liberty::Port| matches!(p.direction, vyges_sta::liberty::Direction::Input | vyges_sta::liberty::Direction::Bidirect) && super::input_pin_capacitance(rep, &p.name) > super::input_pin_capacitance(current, &p.name);
+            for net in pe_instance_nets(self.design.as_design().netlist(), ctx.libs, &target.inst, &target.cell, grows) {
+                self.design.ensure_wire_parasitic(&net).map_err(|e| Stop::error("RSZ-EST", e))?;
+            }
+        }
         let inst = target.inst.clone();
         let edits = self.design.take_timer_edits();
         let design = self.design.as_design();
@@ -2886,6 +2899,18 @@ fn pe_all_moves_are_bank_swaps(pe: &ParallelEval, pool: &BatchPool) -> bool {
 /// tabu list. `None`: the culprits decide.
 fn pe_bank_split(tail_active: bool, speculating: bool, improves_wns: bool, moves: &[(usize, bool)]) -> Option<Vec<usize>> {
     (tail_active && !speculating && improves_wns && moves.iter().any(|&(_, bank)| bank)).then(|| moves.iter().filter(|&&(_, bank)| !bank).map(|&(k, _)| k).collect())
+}
+
+/// The nets on the instance's pins whose port (of its current cell) `pick` takes, in the order of
+/// the netlist's nets, each once: what `ensureWireParasitic` estimates again before a flip-flop
+/// swap reads a load (OpenROAD #12554, `estimate_wires`).
+fn pe_instance_nets(nl: &vyges_sta::netlist::Netlist, libs: &crate::preamble::Libs, inst: &str, cell: &str, pick: impl Fn(&vyges_sta::liberty::Port) -> bool) -> Vec<String> {
+    let Some(c) = libs.link_cell(cell) else { return Vec::new() };
+    nl.nets
+        .iter()
+        .filter(|n| n.pins.iter().any(|p| matches!(p, vyges_sta::netlist::Conn::Inst(k, port) if nl.insts[*k].0 == inst && c.port(port).is_some_and(&pick))))
+        .map(|n| n.name.clone())
+        .collect()
 }
 
 /// Which Mt moves check the replacement's limits again when applied: both cell swaps — the batch
@@ -5888,6 +5913,36 @@ mod tests {
         assert!(size_up_option_grows(true, (10, 2.0), (20, 2.5)));
         assert!(size_up_option_grows(true, (10, 2.0), (10, 3.0)));
         assert!(!size_up_option_grows(true, (10, 2.0), (8, 1.0)));
+    }
+
+    /// Rule (`replacementPreservesMaxCap(..., estimate_wires)` and `replacementKeepsOutputLimits`,
+    /// OpenROAD #12554): a flip-flop swap estimates the wires of a net again before it reads the
+    /// net's load: on the input side only the nets of the inputs whose capacitance the
+    /// replacement raises, on the output side every output's net; each net once.
+    #[test]
+    fn a_flip_flop_swap_estimates_the_nets_it_reads_again() {
+        let pin = |p: &str, cap: f32, dir: &str| format!("pin ({p}) {{ direction : {dir} ; capacitance : {cap} ; }}");
+        let ff = |name: &str, d1: f32| format!("cell ({name}) {{ {} {} {} {} {} }}", pin("D0", 0.001, "input"), pin("D1", d1, "input"), pin("CK", 0.001, "input"), pin("Q0", 0.0, "output"), pin("QN0", 0.0, "output"));
+        let text = format!("library (n) {{ capacitive_load_unit (1, pf) ; {} {} }}", ff("F", 0.001), ff("FL", 0.006));
+        let libs = crate::preamble::Libs { libs: vec![vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()], ..Default::default() };
+        use vyges_sta::netlist::{inst, Conn, Net, Netlist};
+        let i = |k: usize, p: &str| Conn::Inst(k, p.into());
+        let nl = Netlist {
+            insts: vec![inst("ff", "F"), inst("gg", "F")],
+            ports: vec![],
+            nets: vec![
+                Net { name: "a".into(), pins: vec![i(0, "D0")] }.into(),
+                Net { name: "shared".into(), pins: vec![i(0, "D1"), i(1, "D1")] }.into(),
+                Net { name: "ck".into(), pins: vec![i(0, "CK"), i(1, "CK")] }.into(),
+                Net { name: "q".into(), pins: vec![i(0, "Q0"), i(0, "QN0")] }.into(),
+                Net { name: "z".into(), pins: vec![i(1, "Q0")] }.into(),
+            ],
+        };
+        let (cur, rep) = (libs.link_cell("F").unwrap(), libs.link_cell("FL").unwrap());
+        let grows = |p: &vyges_sta::liberty::Port| p.direction == vyges_sta::liberty::Direction::Input && super::super::input_pin_capacitance(rep, &p.name) > super::super::input_pin_capacitance(cur, &p.name);
+        assert_eq!(pe_instance_nets(&nl, &libs, "ff", "F", grows), ["shared"]);
+        assert_eq!(pe_instance_nets(&nl, &libs, "ff", "F", |p| p.direction.drives()), ["q"]);
+        assert_eq!(pe_instance_nets(&nl, &libs, "gg", "F", |p| p.direction.drives()), ["z"]);
     }
 
     #[test]
