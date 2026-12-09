@@ -465,10 +465,21 @@ mod tests {
     #[test]
     fn a_repeater_is_clamped_into_the_core() {
         let core = Some((100, 200, 1100, 1200));
-        assert_eq!(clamp_loc_to_core(core, (50, 50), (0, 5000)), (100, 1150));
-        assert_eq!(clamp_loc_to_core(core, (50, 50), (500, 500)), (500, 500));
-        assert_eq!(clamp_loc_to_core(core, (2000, 50), (900, 500)), (100, 500));
-        assert_eq!(clamp_loc_to_core(None, (50, 50), (-7, 9)), (-7, 9));
+        assert_eq!(clamp_loc_to_core(core, &[], (50, 50), (0, 5000)), (100, 1150));
+        assert_eq!(clamp_loc_to_core(core, &[], (50, 50), (500, 500)), (500, 500));
+        assert_eq!(clamp_loc_to_core(core, &[], (2000, 50), (900, 500)), (100, 500));
+        assert_eq!(clamp_loc_to_core(None, &[], (50, 50), (-7, 9)), (-7, 9));
+        // Rule (`clampLocToCore`, OpenROAD #12555): an L-shaped core (the upper right cut away)
+        // is its boost rectangles; a cell inside one stays, one in the cut goes to the nearest
+        // rectangle that holds it, the first of equals.
+        let l = vyges_rsz::odb_design::polygon_rects(&[(0, 0), (1000, 0), (1000, 500), (500, 500), (500, 1000), (0, 1000)]);
+        assert_eq!(l, vec![(0, 0, 1000, 500), (0, 500, 500, 1000)]);
+        assert!(vyges_rsz::odb_design::polygon_rects(&[(0, 0), (10, 0), (10, 10), (0, 10)]).is_empty());
+        let bbox = Some((0, 0, 1000, 1000));
+        assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (100, 800)), (100, 800));
+        assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (900, 700)), (900, 450));
+        assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (700, 900)), (450, 900));
+        assert_eq!(clamp_loc_to_core(bbox, &l, (50, 50), (600, 600)), (600, 450));
     }
 
     // Rule (the command's argument parsing): -buffer_gain only sets pre_placement; -max_wire_length is microns.

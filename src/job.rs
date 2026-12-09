@@ -142,6 +142,7 @@ pub fn repair_tie_fanout(db: &mut Db, libs: &Libs, args: &[String], block_inited
     let separation_dbu = separation_dbu(separation, if block_inited { f64::from(db.tech_get_db_units_per_micron()) } else { 0.0 });
     let core = (db.block_get_core_area_x_min(), db.block_get_core_area_y_min(), db.block_get_core_area_x_max(), db.block_get_core_area_y_max());
     let core = (core != (0, 0, 0, 0)).then_some(core);
+    let core_rects = crate::odb_design::core_rects(db);
     let size = (db.master_get_width(cell) as i32, db.master_get_height(cell) as i32);
     let block = db.block_name();
 
@@ -195,7 +196,7 @@ pub fn repair_tie_fanout(db: &mut Db, libs: &Libs, args: &[String], block_inited
             let name = db.make_new_inst_name(&base, "IF_NEEDED_WITH_UNDERSCORE").map_err(e)?;
             db.create_inst(cell, &name).map_err(e)?;
             db.inst_set_source_type(&name, "TIMING").map_err(e)?;
-            let at = clamp_loc_to_core(core, size, (tx, ty));
+            let at = clamp_loc_to_core(core, &core_rects, size, (tx, ty));
             db.set_inst_location(&name, at.0, at.1).map_err(e)?;
             if !placed {
                 db.inst_set_placement_status(&name, "UNPLACED").map_err(e)?;

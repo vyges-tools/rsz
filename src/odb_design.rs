@@ -53,6 +53,9 @@ pub struct CliDesign<'a> {
     pub info: NetInfo,
     /// `core_` and `core_exists_`.
     pub core: Option<(i32, i32, i32, i32)>,
+    /// `core_rects_` (OpenROAD #12555): a rectilinear core's rectangles, in boost's
+    /// `get_rectangles` order; empty for a rectangular core.
+    pub core_rects: Vec<(i32, i32, i32, i32)>,
     /// The port loads in force while this command runs: what an estimate made now is reduced against.
     pub port_caps: PortCaps,
     /// `set_propagated_clock` in force: a re-estimated clock net is a propagated one.
@@ -797,6 +800,7 @@ impl<'a> CliDesign<'a> {
             invalid: BTreeSet::new(),
             info,
             core: None,
+            core_rects: core_rects(db),
             port_caps: PortCaps::new(),
             propagated: false,
             journal: Vec::new(),
@@ -1703,7 +1707,7 @@ impl CliDesign<'_> {
     }
 
     pub fn clamp_loc_to_core(&self, loc: (i32, i32), master: &str) -> (i32, i32) {
-        clamp_loc_to_core(self.core, (self.db.master_get_width(master) as i32, self.db.master_get_height(master) as i32), loc)
+        clamp_loc_to_core(self.core, &self.core_rects, (self.db.master_get_width(master) as i32, self.db.master_get_height(master) as i32), loc)
     }
 
     /// `insertBufferBeforeLoads(net, loads, …)`: on `net`, else the first load's.
@@ -2695,11 +2699,89 @@ pub fn should_legalize(route_parasitics: bool, detailed_routes: bool) -> bool {
     route_parasitics || detailed_routes
 }
 
-pub fn clamp_loc_to_core(core: Option<(i32, i32, i32, i32)>, (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
-    let Some((x0, y0, x1, y1)) = core else { return (x, y) };
-    let x_max = x0.max(x1 - w);
-    let y_max = y0.max(y1 - h);
-    (x.clamp(x0, x_max), y.clamp(y0, y_max))
+/// `core_rects_` (`Resizer` at the b6cfa691 pin, OpenROAD #12555): a core polygon that is no
+/// rectangle (`isRect`), as boost's `get_rectangles` slices it (a HORIZONTAL polygon set); none for
+/// a rectangle or no core.
+pub fn core_rects(db: &Db) -> Vec<(i32, i32, i32, i32)> {
+    polygon_rects(&db.core_area_polygon().unwrap_or_default())
+}
+
+/// [`core_rects`] of the polygon's vertices.
+pub fn polygon_rects(points: &[(i32, i32)]) -> Vec<(i32, i32, i32, i32)> {
+    let mut pts: Vec<(i32, i32)> = points.to_vec();
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    let xs: BTreeSet<i32> = pts.iter().map(|p| p.0).collect();
+    let ys: BTreeSet<i32> = pts.iter().map(|p| p.1).collect();
+    // `Polygon::isRect`: four corners of one box
+    if pts.len() < 4 || (pts.len() == 4 && xs.len() == 2 && ys.len() == 2) {
+        return Vec::new();
+    }
+    // the region as slabs between consecutive y's (crossings of the vertical edges), unioned: the
+    // set's canonical form, whatever the polygon's own vertices
+    let ys: Vec<i32> = ys.into_iter().collect();
+    let mut set = crate::polygon90::Polygon90Set::new();
+    for w in ys.windows(2) {
+        let mid2 = i64::from(w[0]) + i64::from(w[1]);
+        let mut cross: Vec<i32> = Vec::new();
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            if a.0 == b.0 {
+                let (lo, hi) = (i64::from(a.1.min(b.1)) * 2, i64::from(a.1.max(b.1)) * 2);
+                if lo < mid2 && mid2 < hi {
+                    cross.push(a.0);
+                }
+            }
+        }
+        cross.sort();
+        for c in cross.chunks(2) {
+            if let [x0, x1] = c {
+                set.insert_rect(crate::polygon90::Rect::new(*x0, w[0], *x1, w[1]));
+            }
+        }
+    }
+    set.rectangles().into_iter().map(|r| (r.xl, r.yl, r.xh, r.yh)).collect()
+}
+
+/// `Resizer::clampLocToCore` at the b6cfa691 pin (OpenROAD #12555): into the core's bounding box;
+/// for a rectilinear core (`rects`), a cell already wholly inside the core stays, any other goes
+/// to the nearest (Manhattan, the first of equals) clamp into a rectangle that can hold it, else
+/// into the bounding box.
+pub fn clamp_loc_to_core(core: Option<(i32, i32, i32, i32)>, rects: &[(i32, i32, i32, i32)], (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
+    let Some(bbox) = core else { return (x, y) };
+    let clamp_to = |(x0, y0, x1, y1): (i32, i32, i32, i32)| {
+        let x_max = x0.max(x1 - w);
+        let y_max = y0.max(y1 - h);
+        (x.clamp(x0, x_max), y.clamp(y0, y_max))
+    };
+    if rects.is_empty() {
+        return clamp_to(bbox);
+    }
+    let cell = (i64::from(x), i64::from(y), i64::from(x) + i64::from(w), i64::from(y) + i64::from(h));
+    let mut covered = 0i64;
+    for &(x0, y0, x1, y1) in rects {
+        let (ix0, iy0, ix1, iy1) = (cell.0.max(x0.into()), cell.1.max(y0.into()), cell.2.min(x1.into()), cell.3.min(y1.into()));
+        // `Rect::overlaps` is inclusive; a touching rectangle adds no area
+        if ix0 <= ix1 && iy0 <= iy1 {
+            covered += (ix1 - ix0) * (iy1 - iy0);
+        }
+    }
+    if covered == (cell.2 - cell.0) * (cell.3 - cell.1) {
+        return (x, y);
+    }
+    let mut best: Option<((i32, i32), i64)> = None;
+    for &r in rects {
+        if r.2 - r.0 < w || r.3 - r.1 < h {
+            continue;
+        }
+        let pt = clamp_to(r);
+        let dist = (i64::from(pt.0) - i64::from(x)).abs() + (i64::from(pt.1) - i64::from(y)).abs();
+        if best.is_none_or(|(_, d)| dist < d) {
+            best = Some((pt, dist));
+        }
+    }
+    best.map_or_else(|| clamp_to(bbox), |(pt, _)| pt)
 }
 
 pub fn sizing_limits(db: &Db) -> Result<vyges_rsz::sizing::SizingLimits, String> {

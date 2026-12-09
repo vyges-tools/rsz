@@ -115,6 +115,9 @@ pub mod buffer_ports;
 pub mod buffered_net;
 pub mod clone;
 pub mod delay_estimator;
+/// Boost.Polygon's Manhattan polygon set (from the detailed router): the rectangles of a
+/// rectilinear core (OpenROAD #12555).
+pub mod polygon90;
 pub mod design;
 pub mod driver_slew;
 #[cfg(feature = "cli")]
