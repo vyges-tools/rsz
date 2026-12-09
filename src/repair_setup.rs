@@ -1821,7 +1821,7 @@ impl Repair<'_, '_> {
             let mut inputs: HashMap<usize, String> = HashMap::new();
             let mut loads = Vec::new();
             let mut net = net;
-            self.export_buffer_tree(&rb.nodes, area_tree, &mut net, &mut loads, &mut count, &mut inputs, "place")?;
+            self.export_buffer_tree(&rb.nodes, area_tree, &mut net, &mut loads, &mut count, &mut inputs, "place", &mut Vec::new())?;
             inserted += count;
             for (inst, ip, op) in &old {
                 self.design.remove_buffer(inst, ip, op).map_err(|e| Stop::error("RSZ-0168", e))?;
@@ -5429,11 +5429,11 @@ impl Repair<'_, '_> {
         let st = &view.stages[index];
         // BufferGenerator always makes its candidate: the attempt, before its apply.
         self.trk_attempt(&st.pin, Move::Buffer)?;
-        let count = match st.rebuffer.clone() {
-            None | Some(RebufProbe::Skip) => 0,
+        let (count, inserted) = match st.rebuffer.clone() {
+            None | Some(RebufProbe::Skip) => (0, Vec::new()),
             Some(RebufProbe::Warn(w)) => {
                 self.report(w);
-                0
+                (0, Vec::new())
             }
             Some(RebufProbe::Ready(probe)) => self.rebuffer_pin(&probe)?,
         };
@@ -5443,11 +5443,11 @@ impl Repair<'_, '_> {
         }
         self.debug("buffer_move", 1, format!("ACCEPT BufferMove {}: Inserted {count} buffers", st.pin));
         let inst = st.inst.clone().unwrap_or_default();
-        Ok(Some(MoveResult { kind: Move::Buffer, count, insts: vec![inst] }))
+        Ok(Some(MoveResult { kind: Move::Buffer, count, insts: touched_by_rebuffer(inst, inserted) }))
     }
 
     /// `Rebuffer::rebufferPin` with the net annotated: the passes, then the export.
-    fn rebuffer_pin(&mut self, probe: &rebuffer::Probe) -> Result<i64, Stop> {
+    fn rebuffer_pin(&mut self, probe: &rebuffer::Probe) -> Result<(i64, Vec<String>), Stop> {
         let rctx = self.ctx.rebuffer.ok_or_else(|| Stop::refused("RSZ-ABSENT", "BufferMove without characterized buffers".into()))?;
         // The SDC network's pathName: a lone escape drops (`out\[12\]` prints `out[12]`).
         self.debug("rebuffer", 2, format!("driver {}", crate::repair_timing::sta_to_sdc(&probe.pin)));
@@ -5466,15 +5466,16 @@ impl Repair<'_, '_> {
             return Err(Stop::refused("RSZ-ORDER", r));
         }
         let chosen = chosen.map_err(|e| Stop::error("RSZ-REBUFFER", e))?;
-        let Some(root) = chosen else { return Ok(0) };
+        let Some(root) = chosen else { return Ok((0, Vec::new())) };
         let net = listed_net_name(self.design.as_design(), &probe.pin).ok_or_else(|| Stop::error("RSZ-REBUFFER", format!("{}: no net", probe.pin)))?;
         let mut count = 0i64;
         let mut inputs: HashMap<usize, String> = HashMap::new();
         let mut loads = Vec::new();
         let mut net = net;
-        self.export_buffer_tree(&rb.nodes, root, &mut net, &mut loads, &mut count, &mut inputs, "rebuffer")?;
+        let mut inserted = Vec::new();
+        self.export_buffer_tree(&rb.nodes, root, &mut net, &mut loads, &mut count, &mut inputs, "rebuffer", &mut inserted)?;
         self.debug("rebuffer", 2, "-------------------------------".into());
-        Ok(count)
+        Ok((count, inserted))
     }
 
     /// `exportBufferTree`'s bottom-up insertion: a load (not dont_touch) is a terminal of the
@@ -5483,12 +5484,12 @@ impl Repair<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     /// `net`: the original driver net (the reference's `Net*`), its name as it stands — a buffer
     /// before a port load names the new net after the port and renames this one.
-    fn export_buffer_tree(&mut self, nodes: &[rebuffer::Node], n: usize, net: &mut String, current: &mut Vec<String>, count: &mut i64, inputs: &mut HashMap<usize, String>, base: &str) -> Result<(), Stop> {
+    fn export_buffer_tree(&mut self, nodes: &[rebuffer::Node], n: usize, net: &mut String, current: &mut Vec<String>, count: &mut i64, inputs: &mut HashMap<usize, String>, base: &str, inserted: &mut Vec<String>) -> Result<(), Stop> {
         match nodes[n].kind.clone() {
-            rebuffer::Kind::Wire { r } | rebuffer::Kind::Via { r, .. } => self.export_buffer_tree(nodes, r, net, current, count, inputs, base),
+            rebuffer::Kind::Wire { r } | rebuffer::Kind::Via { r, .. } => self.export_buffer_tree(nodes, r, net, current, count, inputs, base, inserted),
             rebuffer::Kind::Junction { r, r2 } => {
-                self.export_buffer_tree(nodes, r, net, current, count, inputs, base)?;
-                self.export_buffer_tree(nodes, r2, net, current, count, inputs, base)
+                self.export_buffer_tree(nodes, r, net, current, count, inputs, base, inserted)?;
+                self.export_buffer_tree(nodes, r2, net, current, count, inputs, base, inserted)
             }
             rebuffer::Kind::Load { pin } => {
                 if self.design.pin_dont_touch(&pin) {
@@ -5500,7 +5501,7 @@ impl Repair<'_, '_> {
             }
             rebuffer::Kind::Buffer { cell, r } => {
                 let mut child = Vec::new();
-                self.export_buffer_tree(nodes, r, net, &mut child, count, inputs, base)?;
+                self.export_buffer_tree(nodes, r, net, &mut child, count, inputs, base, inserted)?;
                 if child.is_empty() {
                     return Ok(());
                 }
@@ -5510,6 +5511,8 @@ impl Repair<'_, '_> {
                 let at = (nodes[n].x, nodes[n].y);
                 let rep = self.design.insert_buffer_before_loads(Some(net.as_str()), &child, &cell, at, base, true, "ALWAYS").map_err(|e| Stop::error("RSZ-INSERT", e))?;
                 *count += 1;
+                // `exportBufferTree`'s `inserted_buffers`, in insertion order (OpenROAD #12398)
+                inserted.push(rep.inst.clone());
                 // the buffer's input is on the original net: its name now (renamed for a port load)
                 if let Some(now) = listed_net_name(self.design.as_design(), &rep.input) {
                     *net = now;
@@ -6357,9 +6360,27 @@ fn over_max_area(design_area: f64, max_area: f64) -> bool {
     }
 }
 
+
+/// A rebuffering move's `touched_instances` (`BufferCandidate::apply`, `RebufferMtCandidate::
+/// apply`; OpenROAD #12398, #12518 at the b6cfa691 pin): the driver, then every buffer this
+/// apply inserted, in `exportBufferTree` order — so the committer's buffer record covers them
+/// (`hasBlockingBufferRemovalMove`, the clone and rebuffer generators' guards). Before: the
+/// driver alone.
+pub(crate) fn touched_by_rebuffer(driver: String, inserted: Vec<String>) -> Vec<String> {
+    std::iter::once(driver).chain(inserted).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`BufferCandidate::apply` / `RebufferMtCandidate::apply`, OpenROAD #12398 / #12518):
+    /// the move touches the driver and then each buffer it inserted, in insertion order.
+    #[test]
+    fn a_rebuffer_move_touches_the_driver_and_its_inserted_buffers() {
+        assert_eq!(touched_by_rebuffer("u1".into(), vec!["rebuffer2".into(), "rebuffer1".into()]), ["u1", "rebuffer2", "rebuffer1"]);
+        assert_eq!(touched_by_rebuffer("u1".into(), Vec::new()), ["u1"]);
+    }
 
     /// Upstream rule (`isPortBuffer`, Rebuffer.cc at f11b4276): over the buffer's OWN terminals
     /// (`dbInst::getITerms`), a net with exactly one instance terminal and at least one port. A

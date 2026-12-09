@@ -2077,12 +2077,14 @@ impl Repair<'_, '_> {
                 let d = self.design.as_design();
                 let Some(net) = listed_net_name(d, &target.driver_pin) else { return Ok(rejected) };
                 let (mut net, mut count, mut inputs, mut loads) = (net, 0i64, HashMap::new(), Vec::new());
-                self.export_buffer_tree(&nodes, root, &mut net, &mut loads, &mut count, &mut inputs, "rebuffer_mt")?;
+                let mut inserted = Vec::new();
+                self.export_buffer_tree(&nodes, root, &mut net, &mut loads, &mut count, &mut inputs, "rebuffer_mt", &mut inserted)?;
                 if count <= 0 {
                     self.debug("rebuffer_mt", 1, format!("REJECT rebuffer_mt {}: exportBufferTree failed", target.driver_pin));
                     return Ok(rejected);
                 }
-                Ok(accepted(target.inst.clone(), count))
+                // the driver and the inserted buffers (OpenROAD #12518)
+                Ok(ApplyResult { accepted: true, move_count: count, touched: crate::repair_setup::touched_by_rebuffer(target.inst.clone(), inserted) })
             }
             other => Err(Stop::refused("RSZ-ABSENT", format!("repair_timing -phases PARALLEL_EVAL: the apply of {} is not modelled", other.name()))),
         }
