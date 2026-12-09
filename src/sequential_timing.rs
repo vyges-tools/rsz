@@ -1206,6 +1206,18 @@ fn keeps_output_limits(swap: &FlipFlopSwap<'_, '_, '_, '_>, output_pins: &[Strin
     keeps
 }
 
+/// `SequentialTimingEstimator::replacementKeepsOutputLimits`: `keepsOutputLimits` for the one
+/// replacement, at the loads the outputs carry NOW. The estimate checked them at the loads before
+/// the batch; a load swapped earlier in the batch can raise them. The caller's timer must hold the
+/// output nets' wire parasitics (the reference estimates them again first, `ensureWireParasitic`:
+/// a swapped load drops them and would leave pin capacitances only).
+pub fn replacement_keeps_output_limits(t: &Timer<'_, '_, '_>, inst: &str, cell: &str, replacement: &str) -> bool {
+    let output_pins = timed_output_pins(t, inst, cell);
+    let candidates = [replacement.to_string()];
+    let swap = FlipFlopSwap { t, inst, cell, candidates: &candidates };
+    keeps_output_limits(&swap, &output_pins)[0]
+}
+
 /// `kindFor`: a capture-cell target's single-bit flip-flop; otherwise a register output (a bank
 /// needs no clock-to-output arc at the naming output) — a bank, else a launch cell. None when the
 /// cell is not a register the estimator can score.
@@ -1645,5 +1657,59 @@ mod tests {
         assert!(!slacks(-1.0, 1.0).worsens(&slacks(-1.0, 1.0)));
         assert!(!slacks(0.5, 0.0).worsens(&slacks(1.0, 1.0)));
         assert!(slacks(1.0, -0.1).worsens(&slacks(1.0, 1.0)));
+    }
+
+    /// Rule (`replacementKeepsOutputLimits`, OpenROAD #12554, at apply): the replacement's output
+    /// limits are checked again at the loads the output drives now, not those of the estimate. A
+    /// smaller-limit flip-flop that fit two light loads no longer fits once a load earlier in the
+    /// batch was swapped to a heavier cell; the current cell, with its larger limit, still does.
+    #[test]
+    fn the_output_limits_are_checked_again_at_the_loads_now() {
+        let gate = "cell_rise (scalar) { values (\"0.1\") ; } cell_fall (scalar) { values (\"0.1\") ; } rise_transition (scalar) { values (\"0.1\") ; } fall_transition (scalar) { values (\"0.1\") ; }";
+        let check = "rise_constraint (scalar) { values (\"0.1\") ; } fall_constraint (scalar) { values (\"0.1\") ; }";
+        let ff = |name: &str, max_cap: f32| {
+            format!(
+                "cell ({name}) {{ ff (IQ, IQN) {{ clocked_on : \"CK\" ; next_state : \"D\" ; }} pin (CK) {{ direction : input ; clock : true ; capacitance : 0.001 ; }}
+                 pin (D) {{ direction : input ; capacitance : 0.001 ; timing () {{ related_pin : \"CK\" ; timing_type : setup_rising ; {check} }} }}
+                 pin (Q) {{ direction : output ; function : \"IQ\" ; max_capacitance : {max_cap} ; timing () {{ related_pin : \"CK\" ; timing_type : rising_edge ; {gate} }} }} }}"
+            )
+        };
+        let buf = |name: &str, cap: f32| format!("cell ({name}) {{ pin (A) {{ direction : input ; capacitance : {cap} ; }} pin (Z) {{ direction : output ; function : \"A\" ; timing () {{ related_pin : \"A\" ; timing_sense : positive_unate ; {gate} }} }} }}");
+        let text = format!(
+            "library (o) {{ delay_model : table_lookup ; time_unit : \"1ns\" ; capacitive_load_unit (1, pf) ; {} {} {} {} }}",
+            ff("FF", 0.010),
+            ff("FFS", 0.005),
+            buf("BUF", 0.002),
+            buf("BIGBUF", 0.004)
+        );
+        let libs = libs_of(vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap());
+        use vyges_sta::netlist::{inst, Net, Netlist, PortDir};
+        let design = |load: &str| {
+            let i = |k: usize, p: &str| Conn::Inst(k, p.into());
+            Netlist {
+                insts: vec![inst("r1", "FF"), inst("b1", "BUF"), inst("b2", load)],
+                ports: vec![("clk".into(), PortDir::Input), ("d".into(), PortDir::Input)],
+                nets: vec![
+                    Net { name: "clk".into(), pins: vec![Conn::Port(0), i(0, "CK")] }.into(),
+                    Net { name: "d".into(), pins: vec![Conn::Port(1), i(0, "D")] }.into(),
+                    Net { name: "q".into(), pins: vec![i(0, "Q"), i(1, "A"), i(2, "A")] }.into(),
+                ],
+            }
+        };
+        let none = HashMap::new();
+        let (equiv, dont_use, pin_id, master_pins, limits) = (Default::default(), BTreeSet::new(), HashMap::new(), HashMap::new(), Default::default());
+        let slack = |_: usize, _: usize, _: Option<usize>| f32::INFINITY;
+        let keeps = |load: &str, replacement: &str| {
+            let netlist = design(load);
+            let gs = [Graph::build(&libs.libs, &netlist).unwrap()];
+            let parasitics = |_: usize| &none;
+            let t = Timer { libs: &libs, gs: &gs, ss: &[], parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: &[], pin_id: &pin_id, master_pins: &master_pins, limits: &limits, slack: &slack };
+            replacement_keeps_output_limits(&t, "r1", "FF", replacement)
+        };
+        // Two 2 fF loads: 4 fF fits the 5 fF limit.
+        assert!(keeps("BUF", "FFS"));
+        // A load swapped to 4 fF: 6 fF breaks it, where the current 10 fF limit holds.
+        assert!(!keeps("BIGBUF", "FFS"));
+        assert!(keeps("BIGBUF", "FF"));
     }
 }

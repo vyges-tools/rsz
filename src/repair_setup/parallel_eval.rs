@@ -2041,7 +2041,7 @@ impl Repair<'_, '_> {
             // SizeUpMtCandidate / VtSwapMtCandidate: `replacementKeepsLimits` again on the state the
             // batch has made (a REJECT), then `replaceCell`.
             Move::SizeUp => {
-                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_preserves_max_cap(target, &c.desc)? {
+                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_keeps_limits(target, &c.desc)? {
                     self.debug("opt_moves", 1, format!("REJECT size_up_mt {}: {} -> {} limit re-check failed", target.driver_pin, target.cell, c.desc));
                     return Ok(rejected);
                 }
@@ -2050,7 +2050,7 @@ impl Repair<'_, '_> {
                 Ok(accepted(target.inst.clone(), 1))
             }
             Move::VtSwap => {
-                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_preserves_max_cap(target, &c.desc)? {
+                if pe_rechecks_limits_at_apply(c.kind) && !self.pe_replacement_keeps_limits(target, &c.desc)? {
                     self.debug("opt_moves", 1, format!("REJECT vt_swap_mt {}: {} -> {} limit re-check failed", target.driver_pin, target.cell, c.desc));
                     return Ok(rejected);
                 }
@@ -2118,6 +2118,46 @@ impl Repair<'_, '_> {
         }
     }
 
+    /// `MoveCandidate::replacementKeepsLimits` at the apply: the fanin drivers' max capacitance,
+    /// then, for a flip-flop target (one with a sequential estimator), the outputs' max
+    /// capacitance and max slew at the loads the batch has left (OpenROAD #12554).
+    fn pe_replacement_keeps_limits(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
+        let flip_flop = target.sequential_estimator.is_some();
+        if !self.pe_replacement_preserves_max_cap(target, replacement)? {
+            return Ok(false);
+        }
+        Ok(!flip_flop || self.pe_replacement_keeps_output_limits(target, replacement)?)
+    }
+
+    /// Whether an earlier move of the batch edited a net on one of the instance's pins.
+    fn pe_instance_net_edited(&self, inst: &str) -> bool {
+        let edited = self.design.pending_nets();
+        let nl = self.design.as_design().netlist();
+        nl.nets.iter().any(|n| edited.contains(&n.name) && n.pins.iter().any(|p| matches!(p, vyges_sta::netlist::Conn::Inst(k, _) if nl.insts[*k].0 == inst)))
+    }
+
+    /// `SequentialTimingEstimator::replacementKeepsOutputLimits` at the apply. While no earlier
+    /// move of the batch edited a net of the instance, its outputs' loads are those the estimate
+    /// checked, and the candidate passed them: true. Else the timer is asked on the edits so far,
+    /// with every edited net's wires estimated again (`ensureWireParasitic` on the outputs).
+    fn pe_replacement_keeps_output_limits(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
+        if !self.pe_instance_net_edited(&target.inst) {
+            return Ok(true);
+        }
+        let ctx = self.ctx;
+        let (inst, cell) = (target.inst.clone(), target.cell.clone());
+        let edits = self.design.take_timer_edits();
+        let design = self.design.as_design();
+        super::timed_all(ctx, design, &mut self.timer, edits, |gs, ss, cs| {
+            let parasitics = |scene: usize| design.parasitics(scene);
+            // Only the libraries, the graphs, their parasitics and the limits are read here.
+            let (equiv, dont_use, pin_id) = (crate::sizing::EquivCells::default(), std::collections::BTreeSet::new(), HashMap::new());
+            let slack = |_: usize, _: usize, _: Option<usize>| super::INF;
+            let timer = crate::sequential_timing::Timer { libs: ctx.libs, gs, ss, parasitics: &parasitics, equiv: &equiv, dont_use: &dont_use, clock_pins: cs, pin_id: &pin_id, master_pins: ctx.master_pins, limits: ctx.limits, slack: &slack };
+            Ok(crate::sequential_timing::replacement_keeps_output_limits(&timer, &inst, &cell, replacement))
+        })
+    }
+
     /// `Resizer::replacementPreservesMaxCap(inst, replacement, mode)` at the apply, on the state
     /// the batch has made: for each input pin of the instance with drivers — a register clock
     /// pin of an ideal clock and a scan pin skipped — a capacitance growth must fit every
@@ -2125,12 +2165,11 @@ impl Repair<'_, '_> {
     /// of the batch edited one of the instance's fanin nets, nothing it reads changed since
     /// `prepareInputCapBudgets`, whose stricter budgets the candidate already passed: true. Else
     /// the timer is asked on the edits so far (the reference's never rejects in the corpus: the
-    /// reject branch is unwitnessed).
+    /// reject branch is unwitnessed). The timer holds every edited net's wires estimated again;
+    /// the reference does that first (`estimate_wires`) for a flip-flop target only, and for any
+    /// other reads a net a swap invalidated at its pin capacitances: not modelled.
     fn pe_replacement_preserves_max_cap(&mut self, target: &Target, replacement: &str) -> Result<bool, Stop> {
-        let edited = self.design.pending_nets();
-        let nl = self.design.as_design().netlist();
-        let fanin_edited = nl.nets.iter().any(|n| edited.contains(&n.name) && n.pins.iter().any(|p| matches!(p, vyges_sta::netlist::Conn::Inst(k, _) if nl.insts[*k].0 == target.inst)));
-        if !fanin_edited {
+        if !self.pe_instance_net_edited(&target.inst) {
             return Ok(true);
         }
         let ctx = self.ctx;
