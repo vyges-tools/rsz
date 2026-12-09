@@ -3326,7 +3326,7 @@ impl HoldRepair<'_, '_> {
         let d = self.design.as_design();
         let parasitics: Vec<HashMap<String, vyges_sta::graph::NetParasitics>> = (0..self.timer.inc.len()).map(|k| d.parasitics(k).clone()).collect();
         // `checkMaxSlewCap`: `checkCapacitance` / `checkSlew` over `scenes()`, in scene 0's vertices.
-        self.query_all(move |gs, _, cs| {
+        self.query_all(move |gs, ss, cs| {
             let (g, clocks) = (&gs[0], &cs[0]);
             let v = (0..g.vertices.len()).position(|x| g.vname(x) == drvr).ok_or_else(|| timer_stop(format!("{drvr}: not in the timing graph")))?;
             let sc = crate::timing::Scenes::new(gs);
@@ -3340,7 +3340,8 @@ impl HoldRepair<'_, '_> {
                     return Ok(false);
                 }
             }
-            let l = crate::timing::check_load_slews(&sc, &info, v, ctx.limits, clocks, 0.0);
+            // `checkLoadSlews`: `check_clks = haveClkSlewLimits()`, the loads' clocks from the search.
+            let l = crate::timing::check_load_slews(&sc, &info, v, ctx.limits, clocks, 0.0, Some(ss));
             Ok(l.slack / l.limit >= RATIO)
         })
     }

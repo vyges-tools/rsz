@@ -1699,7 +1699,8 @@ fn repair_net<'g>(design: &mut dyn Design, graphs: Vec<Graph<'g>>, drvr: usize, 
     // Then the load slews (not a tristate driver: those are refused upstream). checkLoadSlews
     // writes the slew only when a load sets it; otherwise the driver check's stays.
     let sc = timing::Scenes::new(gs!());
-    let ls = timing::check_load_slews(&sc, design.net_info(), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin);
+    // No clock-scoped limit reaches repair_design (refused at read): no clocks to look up.
+    let ls = timing::check_load_slews(&sc, design.net_info(), drvr, &inputs.limits, &gs!()[0].ideal_clock, ctx.args.slew_margin, None);
     let viol_scene = corner_w_load_slew_viol;
     let annotated = viol_scene.is_some();
     let shown_slew = ls.slew.or(slew1).unwrap_or(0.0);

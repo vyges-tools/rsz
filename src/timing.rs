@@ -642,14 +642,29 @@ pub struct SlewCheck {
 /// index wins too (so a later scene's rise can replace an earlier scene's fall). `None`: no limit
 /// (no scene).
 pub fn check_slew(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet) -> Option<SlewCheck> {
+    check_slew_clks(sc, v, limits, clocks, None)
+}
+
+/// `Sta::checkSlew(pin, scenes, max, check_clks)`: [`check_slew`], and with `check_clks` (each
+/// scene's search given, and a clock-scoped limit set) `CheckSlews::findLimit` also takes, per
+/// edge, the data-path limit of each of the pin's clock domains in that scene when tighter (an
+/// ideal clock pin is not checked, so its clock-path limit never applies here).
+pub fn check_slew_clks(sc: &Scenes<'_, '_>, v: usize, limits: &Limits, clocks: &impl PinSet, check_clks: Option<&[vyges_sta::search::Search<'_, '_>]>) -> Option<SlewCheck> {
     if clocks.has(v) {
         return None;
     }
+    let check_clks = check_clks.filter(|_| !limits.clock_slew_limits.is_empty());
     let mut best: Option<SlewCheck> = None;
     for (k, g) in sc.graphs.iter().enumerate() {
         let vk = sc.at(k, v);
         for rf in [RISE, FALL] {
-            let (limit, exists) = pin_slew_limit(g, vk, limits);
+            let (mut limit, mut exists) = pin_slew_limit(g, vk, limits);
+            if let Some(ss) = check_clks {
+                let limit1 = clock_slew_limit(limits, &ss[k], vk, false, rf);
+                if limit1 < INF && (!exists || limit > limit1) {
+                    (limit, exists) = (limit1, true);
+                }
+            }
             if !exists {
                 continue;
             }
@@ -704,14 +719,14 @@ pub struct LoadSlews {
 /// smallest slack sets the slew. Without one (an ideal clock pin, or no limit): when the pin has
 /// a liberty port whose library has a `default_max_transition`, that default becomes the
 /// running limit — and nothing else (the reference computes a slew there and drops it).
-pub fn check_load_slews(sc: &Scenes<'_, '_>, info: &NetInfo, drvr: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64) -> LoadSlews {
+pub fn check_load_slews(sc: &Scenes<'_, '_>, info: &NetInfo, drvr: usize, limits: &Limits, clocks: &impl PinSet, slew_margin: f64, check_clks: Option<&[vyges_sta::search::Search<'_, '_>]>) -> LoadSlews {
     let g = sc.link();
     let mut out = LoadSlews { slew: None, limit: INF, slack: INF, scene: None };
     for p in connected_pins(g, info, drvr) {
         if p == drvr {
             continue;
         }
-        match check_slew(sc, p, limits, clocks) {
+        match check_slew_clks(sc, p, limits, clocks, check_clks) {
             None => {
                 if let Some((lib, _)) = port_of(g, p) {
                     if let Some(default) = lib.default_max_transition {
@@ -1112,5 +1127,30 @@ mod tests {
         assert_eq!((lim(&limits, d1, RISE), lim(&limits, d1, FALL)), (0.15e-9, 0.15e-9));
         assert_eq!(lim(&limits, q1, FALL), INF);
         assert_eq!(clock_slew_limit_both(&limits, &s, q1, false), 0.2e-9);
+    }
+
+    /// Rule (`Sta::checkSlew(pin, scenes, max, check_clks)`, `CheckSlews::findLimit`; asked with
+    /// `check_clks` by `Resizer::checkLoadSlews` when a clock limit exists): with the pin's clocks,
+    /// a data-path limit tighter than the port's (here the design's) is the limit checked; without
+    /// them only the port's is; an ideal clock pin is not checked at all.
+    #[test]
+    fn the_slew_check_with_clocks_takes_a_tighter_clock_limit() {
+        use crate::timed_fixture as fx;
+        let libs = vec![fx::library()];
+        let (netlist, sdc) = (fx::netlist(), fx::sdc());
+        let gs = [fx::graph(&libs, &netlist, &sdc)];
+        let ss = [fx::search(&gs[0], &sdc)];
+        let g = &gs[0];
+        let sc = Scenes::new(&gs);
+        let mut limits = Limits { design_max_transition: Some(1e-9), ..Default::default() };
+        limits.clock_slew_limits.insert("c".into(), [[Some(0.01e-9), Some(0.01e-9)], [Some(0.2e-9), Some(0.2e-9)]]);
+        let d2 = fx::vertex(g, "f2/D", false);
+        let with = check_slew_clks(&sc, d2, &limits, &g.ideal_clock, Some(&ss)).unwrap();
+        assert_eq!(with.limit, 0.2e-9);
+        assert_eq!(with.slack, 0.2e-9 - g.slew[d2][with.rf][MAX]);
+        assert_eq!(check_slew_clks(&sc, d2, &limits, &g.ideal_clock, None).unwrap().limit, 1e-9);
+        assert_eq!(check_slew(&sc, d2, &limits, &g.ideal_clock).unwrap().limit, 1e-9);
+        let ck2 = fx::vertex(g, "f2/CLK", false);
+        assert!(check_slew_clks(&sc, ck2, &limits, &g.ideal_clock, Some(&ss)).is_none(), "an ideal clock pin is not checked");
     }
 }
