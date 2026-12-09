@@ -1556,8 +1556,16 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     Some(rt::PhasePlan::ParallelEval) if !a.setup => return Err("repair_timing -phases PARALLEL_EVAL without -setup: not modelled".into()),
                     _ => {}
                 }
-                if !estimated && !gr_estimated {
+                // No estimate (`ParasiticsSrc::kNone`): the nets have no parasitics, before or after
+                // an edit, and `makeBufferedNet` has none to build from. Modelled for the sizing
+                // moves alone, whose estimates read no buffered net.
+                let no_estimate = !estimated && !gr_estimated;
+                if no_estimate && !rt::moves_read_no_buffered_net(&a, plan.is_some(), recover) {
                     return Err("repair_timing without estimate_parasitics -placement: not modelled".into());
+                }
+                // `est::check_parasitics`, last of the Tcl's checks before the repair.
+                if no_estimate && !hold_part {
+                    timing_runs.prefix.push(rt::NO_ESTIMATE_WARNING.to_string());
                 }
                 let m = masters(&db)?;
                 // VT categories (IMPLANT obstructions) are read where the reference reads them: the
@@ -1615,6 +1623,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         }
                         vec![map].into()
                     }
+                    None if no_estimate => vec![HashMap::new(); libs.scene_count()].into(),
                     None => {
                         let mut est_rc = estimate_rc.clone().expect("estimated");
                         est_rc.sort_clk_and_signal_layers();
@@ -1928,8 +1937,9 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                     crate::stage("rt:graph_and_preamble");
                     let info = net_info(&db, &netlist)?;
                     crate::stage("rt:net_info");
-                    // Global-route parasitics are estimated whatever the wire RC says.
-                    let estimating = gr_estimated || !no_signal_cap(&db, &rc);
+                    // Global-route parasitics are estimated whatever the wire RC says; with no
+                    // estimate at all an edited net stays without parasitics.
+                    let estimating = gr_estimated || (!no_estimate && !no_signal_cap(&db, &rc));
                     // `IncrementalParasiticsGuard` on a global-route source: the router alive over
                     // the repair (`IncrementalGRoute`), from the state `global_route` left.
                     let gr = match (gr_estimated, groute.as_ref(), groute_opts.as_ref()) {

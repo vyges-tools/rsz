@@ -109,6 +109,18 @@ pub enum Move {
     BufferToInverters,
 }
 
+/// `est::check_parasitics` with no estimate (`have_estimated_parasitics` false), as the Tcl of
+/// repair_timing logs it after its argument checks.
+pub const NO_ESTIMATE_WARNING: &str = "[WARNING EST-0027] no estimated parasitics. Using wire load models.";
+
+/// Whether a repair_timing call under no parasitics source (`ParasiticsSrc::kNone`) reads only
+/// what that source gives: setup alone, the legacy pipeline (no `-phases`, not `-recover_power`),
+/// and an explicit `-sequence` of sizing moves (VT swap, size up, size up match, pin swap) — no
+/// move that builds a buffered net (`makeBufferedNet` returns none there) or estimates a wire.
+pub fn moves_read_no_buffered_net(a: &Args, phases: bool, recover: bool) -> bool {
+    a.setup && !a.hold && !phases && !recover && !a.sequence.is_empty() && a.sequence.iter().all(|m| matches!(m, Move::VtSwap | Move::SizeUp | Move::SizeUpMatch | Move::SwapPins))
+}
+
 impl Move {
     /// `moveName`.
     pub fn name(self) -> &'static str {
@@ -825,6 +837,20 @@ pub fn timing_points(g: &vyges_sta::graph::Graph<'_>, search: &vyges_sta::search
 
 #[cfg(test)]
 mod tests {
+    /// Upstream rule (`Resizer::makeBufferedNet` under `ParasiticsSrc::kNone` returns no tree, and
+    /// `estimateWireParasitic` makes nothing): with no estimate the repair is modelled only for a
+    /// setup-only legacy run whose `-sequence` holds sizing moves alone.
+    #[test]
+    fn no_estimate_is_modelled_for_sizing_moves_only() {
+        let p = |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(moves_read_no_buffered_net(&p(&["-setup", "-sequence", "vt_swap"]), false, false));
+        assert!(moves_read_no_buffered_net(&p(&["-setup", "-sequence", "vt_swap,sizeup,swap"]), false, false));
+        assert!(!moves_read_no_buffered_net(&p(&["-setup", "-sequence", "vt_swap,buffer"]), false, false));
+        assert!(!moves_read_no_buffered_net(&p(&["-setup"]), false, false), "the default sequence buffers");
+        assert!(!moves_read_no_buffered_net(&p(&["-setup", "-sequence", "vt_swap"]), true, false), "a -phases policy");
+        assert!(!moves_read_no_buffered_net(&p(&["-setup", "-hold", "-sequence", "vt_swap"]), false, false));
+    }
+
     /// Upstream `proc repair_timing` resolves `-phases` / `-policy` / `-policies` to one value and
     /// counts how many of the three NAMES were given: more than one is `utl::error RSZ 222`. One
     /// name repeated is one key whose last value wins (`parse_key_args` sets the array twice).
