@@ -174,23 +174,15 @@ impl Walk<'_, '_> {
                 split_wire = true;
             }
             if load_slew > f64::from(max_load_slew_margined) {
-                // The quadratic's terms are declared float; `sqrt` of the float discriminant is the
-                // FLOAT overload (both reference roots in the corpus reproduce only this way).
-                let a = (wire_res * wire_cap * shape / 2.0) as f32;
-                let b = (f64::from(r_drvr) * wire_cap + wire_res * ref_cap * shape) as f32;
-                let c = (f64::from(r_drvr) * ref_cap - f64::from(max_load_slew_margined)) as f32;
-                let mut l = 0.0f32;
-                if a > 1e-12 {
-                    let discriminant = b * b - 4.0 * a * c;
-                    if discriminant >= 0.0 {
-                        l = (-b + discriminant.sqrt()) / (2.0 * a);
-                    }
-                } else if b > 1e-12 {
-                    l = -c / b;
-                }
-                crate::tpush!(trace, "wquad|{}|{}|{}|{}", g(f64::from(a)), g(f64::from(b)), g(f64::from(c)), g(f64::from(l)));
+                // The quadratic's terms in double (OpenROAD #12457): `a`, `b`, `c` from the
+                // double wire RC, the float drive resistance and slew limit promoted.
+                let a = wire_res * wire_cap * shape / 2.0;
+                let b = f64::from(r_drvr) * wire_cap + wire_res * ref_cap * shape;
+                let c = f64::from(r_drvr) * ref_cap - f64::from(max_load_slew_margined);
+                let l = slew_split_length(a, b, c);
+                crate::tpush!(trace, "wquad|{}|{}|{}|{}", g(a), g(b), g(c), g(l));
                 if l >= 0.0 {
-                    split_length = split_length.min(self.meters_to_dbu(f64::from(l)));
+                    split_length = split_length.min(self.meters_to_dbu(l));
                 } else {
                     split_length = 0;
                 }
@@ -560,6 +552,23 @@ fn net_alone(nl: &Netlist, k: usize) -> Option<Netlist> {
     })
 }
 
+/// `repairNetWire`'s slew split (OpenROAD #12457 at the b6cfa691 pin): the largest wire length `l`
+/// with `a l^2 + b l + c <= 0`, in double, as the cancellation-free root `-2c / (b + sqrt(b^2 -
+/// 4ac))` — only when `c <= 0` (else -1: the wire is split at 0); a negative discriminant is -1, a
+/// non-positive denominator 0. (Before: float terms, `(-b + sqrt(disc)) / 2a` above `a > 1e-12`,
+/// `-c / b` below it.)
+fn slew_split_length(a: f64, b: f64, c: f64) -> f64 {
+    let mut l = -1.0;
+    if c <= 0.0 {
+        let discriminant = b * b - 4.0 * a * c;
+        if discriminant >= 0.0 {
+            let denom = b + discriminant.sqrt();
+            l = if denom > 0.0 { (-2.0 * c) / denom } else { 0.0 };
+        }
+    }
+    l
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,6 +764,24 @@ mod tests {
         assert_eq!(wire_load_cap_hint(buf_dist, 2000, wire_cap, ref_cap).to_bits(), 0x296c_fccf);
         let in_float = (buf_dist as f32 / (2000.0_f64 * 1e6) as f32) * wire_cap as f32 + ref_cap as f32;
         assert_eq!(in_float.to_bits(), 0x296c_fcce);
+    }
+
+    // Rule (repairNetWire, OpenROAD #12457): the slew split length is the double root
+    // `-2c / (b + sqrt(b^2 - 4ac))` for `c <= 0`, else -1 — it reduces to `-c / b` as `a` goes to
+    // 0 with no branch, and it does not cancel. Values from the old float form differ in the
+    // last bits; a positive `c` (the load alone breaks the limit) is no root.
+    #[test]
+    fn the_slew_split_is_the_cancellation_free_double_root() {
+        let (a, b, c) = (3.2e-3_f64, 2.5e-4_f64, -4.0e-11_f64);
+        let want = (-2.0 * c) / (b + (b * b - 4.0 * a * c).sqrt());
+        assert_eq!(slew_split_length(a, b, c).to_bits(), want.to_bits());
+        let (af, bf, cf) = (a as f32, b as f32, c as f32);
+        let old = f64::from((-bf + (bf * bf - 4.0 * af * cf).sqrt()) / (2.0 * af));
+        assert_ne!(slew_split_length(a, b, c).to_bits(), old.to_bits(), "the old float root");
+        // a = 0: the linear root, through the same formula
+        assert_eq!(slew_split_length(0.0, 2.0, -4.0), 2.0);
+        assert_eq!(slew_split_length(1.0, 1.0, 0.5), -1.0, "c > 0: no conforming length");
+        assert_eq!(slew_split_length(1.0, 0.0, 0.0), 0.0, "denominator 0");
     }
 
     // Rule (repairNetWire: `length -= buf_dist`): an int less a double, back to int — truncated,
