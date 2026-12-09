@@ -3624,6 +3624,13 @@ fn size_up_mt_estimate_of(d: &crate::delay_estimator::DelayEstimate, cost_diviso
     e
 }
 
+/// The path arc `VtSwapMtGenerator::generate`'s dual-RF drive guard reads: the estimator
+/// context's target arc, none for a whole flip-flop swap (a target with a sequential estimator).
+fn vt_swap_guard_arc(target: &Target) -> Option<&crate::delay_estimator::SelectedArc> {
+    let whole_swap = target.sequential_estimator.is_some();
+    target.estimator_context.as_ref().filter(|_| !whole_swap).map(|c| &c.target().arc)
+}
+
 /// `VtSwapMtCandidate::estimate`: the window estimate of the VT cell. Not legal: a non-improving
 /// estimate keeps its gain as raw gain and, cost-scaled, as score; any other reject scores 0 with
 /// none. Legal: scored by the gain less the cell swap's side costs, cost-scaled ([`cost_scaled`]).
@@ -3687,17 +3694,18 @@ fn charge_cell_swap_side_costs(d: &crate::delay_estimator::DelayEstimate, e: &mu
 }
 
 /// `VtSwapMtGenerator::generate`: the VT equivalents of the instance's cell other than it
-/// (`selectCandidateCells`), each kept when it passes the dual-RF drive guard (when on and the
-/// candidate has the arc's output port at its scene) and fits the input cap budgets.
+/// (`selectCandidateCells`), each kept when it passes the dual-RF drive guard (when on, the target
+/// has a path arc and the candidate has the arc's output port at its scene) and fits the input cap
+/// budgets. A flip-flop swap (the target has a sequential estimator, which scores it) has no path
+/// arc to guard, with or without an estimator context.
 fn vt_swap_mt_generate(target: &Target, ctx: &super::Ctx<'_>, cfg: &MtConfig, names: &ImpactNames<'_>) -> Result<Vec<Candidate>, Stop> {
-    let Some(context) = &target.estimator_context else { return Ok(Vec::new()) };
-    let arc = &context.target().arc;
+    let arc = vt_swap_guard_arc(target);
     let budgets = target.input_cap_budgets.as_deref().unwrap_or(&[]);
-    let output = crate::delay_estimator::arc_ports(ctx.libs, arc).map(|(_, o)| o);
-    let current_scene = ctx.libs.scene_cell(arc.scene, &arc.cell);
+    let output = arc.and_then(|arc| crate::delay_estimator::arc_ports(ctx.libs, arc)).map(|(_, o)| o);
+    let current_scene = arc.and_then(|arc| ctx.libs.scene_cell(arc.scene, &arc.cell));
     let mut fitting: Vec<(String, f32)> = Vec::new();
     for (cell, ratio) in select_candidate_cells(ctx, &target.cell) {
-        if cfg.dual_rf_drive_guard {
+        if let (true, Some(arc)) = (cfg.dual_rf_drive_guard, arc) {
             if let (Some(out), Some(current)) = (&output, current_scene) {
                 if let Some(candidate) = ctx.libs.scene_cell(arc.scene, &cell).filter(|c| c.port(out).is_some()) {
                     if !drive_res_no_higher_on_both_rf(current, candidate, out) {
@@ -5746,6 +5754,21 @@ mod tests {
         };
         let pins = [("INV", vec!["A", "ZN"]), ("NAND2", vec!["B", "A", "ZN"]), ("BUF", vec!["A", "Z"])];
         (nl, pins.into_iter().map(|(c, ps)| (c.to_string(), ps.into_iter().map(String::from).collect())).collect())
+    }
+
+    // VtSwapMtGenerator::generate (OpenROAD #12554): a flip-flop swap, scored by the target's
+    // sequential estimator, has no path arc to guard — the dual-RF drive guard reads the target
+    // arc only of a target without one; a target with neither has no arc either.
+    #[test]
+    fn a_whole_flip_flop_swap_has_no_path_arc_to_guard() {
+        let mut t = target_at(0);
+        assert!(vt_swap_guard_arc(&t).is_none());
+        let mut ctx = crate::delay_estimator::EstimatorContext::new(2);
+        ctx.path_stages.push(stage_at("b1/Z"));
+        t.estimator_context = Some(ctx);
+        assert_eq!(vt_swap_guard_arc(&t).map(|a| a.scene), Some(0));
+        t.sequential_estimator = Some(bare_sequential_estimator(&[]));
+        assert!(vt_swap_guard_arc(&t).is_none());
     }
 
     fn stage_at(driver_pin: &str) -> crate::delay_estimator::DelayStageState {
