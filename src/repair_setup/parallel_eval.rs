@@ -1862,7 +1862,7 @@ impl Repair<'_, '_> {
     /// the `opt_moves` TOTAL debug line, which is not printed: not kept. A false return is
     /// RSZ-2038 at the caller.
     fn pe_reject_pending_cell_move(&mut self, result: &ApplyResult, kind: Move, driver_pin: &str) -> Result<(), Stop> {
-        if !result.accepted || result.move_count != 1 || result.touched.len() != 1 || !matches!(kind, Move::SizeUp | Move::VtSwap) {
+        if !result.accepted || result.move_count != 1 || result.touched.len() != 1 || !is_revertible_cell_move(kind) {
             return Err(Stop::error("RSZ-2038", "PARALLEL_EVAL salvage lost its pending cell move".into()));
         }
         let ids: Vec<u32> = result.touched.iter().map(|i| self.design.inst_id(i)).collect();
@@ -2938,11 +2938,19 @@ fn pe_rechecks_limits_at_apply(kind: Move) -> bool {
     matches!(kind, Move::SizeUp | Move::VtSwap)
 }
 
+/// `MoveCommitter::isRevertibleCellMove` (OpenROAD #12629): a size up or a VT swap — a
+/// single-instance cell swap that a salvage can put back in place (`replaceCell`) and whose
+/// pending record it can drop. Not a matched size up. One predicate for its three readers:
+/// `recordSwap`, `selfStageDelayDelta` and `rejectPendingCellMove`.
+pub(crate) fn is_revertible_cell_move(kind: Move) -> bool {
+    matches!(kind, Move::SizeUp | Move::VtSwap)
+}
+
 /// `recordSwap`: a size or VT swap remembers the cell it replaces. (`replaceCell` finds masters
 /// by the liberty cell's name, and every master here is named as its cell, so the check that the
 /// name maps to the instance's master always holds.)
 fn pe_record_swap(candidate: &Candidate, target: &Target, evaluation_index: usize) -> Option<SwapRecord> {
-    matches!(candidate.kind, Move::SizeUp | Move::VtSwap).then(|| SwapRecord { evaluation_index, inst: target.inst.clone(), before_cell: target.cell.clone(), result: ApplyResult::default(), reverted: false })
+    is_revertible_cell_move(candidate.kind).then(|| SwapRecord { evaluation_index, inst: target.inst.clone(), before_cell: target.cell.clone(), result: ApplyResult::default(), reverted: false })
 }
 
 /// The `MoveResult` type an Mt candidate reports (its own move type: RebufferMt is kBuffer).
@@ -2996,7 +3004,7 @@ fn pe_load_slack(gs: &[vyges_sta::graph::Graph<'_>], ss: &[vyges_sta::search::Se
 /// its prepared delay, less `culprit_delay_ratio` of the stages' prepared total. None for other
 /// moves, without a window, or when a stage has no matching arc on the graph.
 fn pe_self_stage_delay_delta(ctx: &super::Ctx<'_>, gs: &[vyges_sta::graph::Graph<'_>], c: &Candidate, target: &Target, culprit_delay_ratio: f32) -> Option<f32> {
-    if !matches!(c.kind, Move::SizeUp | Move::VtSwap) {
+    if !is_revertible_cell_move(c.kind) {
         return None;
     }
     let state = target.estimator_context.as_ref()?;
@@ -6449,6 +6457,27 @@ mod tests {
         assert_eq!(pe_guarded_side_pins(&c(Move::Buffer, "", vec!["s/A".into()]), &t), vec!["s/A".to_string()]);
         assert!(pe_guarded_side_pins(&c(Move::Unbuffer, "remove", Vec::new()), &t).is_empty());
         assert!(pe_guarded_side_pins(&c(Move::SizeDownFanout, "", Vec::new()), &t).is_empty());
+    }
+
+    /// Rule (`MoveCommitter::isRevertibleCellMove`, OpenROAD #12629, its gtest
+    /// `RejectPendingCellMoveMatchesIsRevertibleCellMove`): of every move kind only a size up and
+    /// a VT swap are revertible cell moves, and only those record the cell a salvage puts back.
+    #[test]
+    fn only_a_size_up_or_a_vt_swap_is_a_revertible_cell_move() {
+        let all = [Move::Buffer, Move::Clone, Move::SizeUp, Move::SizeUpMatch, Move::SizeDownFanout, Move::SwapPins, Move::VtSwap, Move::Unbuffer, Move::SplitLoad, Move::Reroute, Move::BufferToInverters];
+        // every kind listed: a new one fails to compile here until it is
+        for m in all {
+            match m {
+                Move::Buffer | Move::Clone | Move::SizeUp | Move::SizeUpMatch | Move::SizeDownFanout | Move::SwapPins | Move::VtSwap | Move::Unbuffer | Move::SplitLoad | Move::Reroute | Move::BufferToInverters => {}
+            }
+        }
+        let t = target_at(2);
+        for kind in all {
+            let expected = kind == Move::SizeUp || kind == Move::VtSwap;
+            assert_eq!(is_revertible_cell_move(kind), expected, "{kind:?}");
+            let c = Candidate { kind, estimate: Estimate { legal: true, score: 1.0, raw_gain: None, reason: "x", tail_admissible: false, side_loss: None, sequential_penalty: None }, desc: String::new(), impact: MoveImpact::default(), tree: None, rebuffer_side_pins: Vec::new() };
+            assert_eq!(pe_record_swap(&c, &t, 0).is_some(), expected, "recordSwap {kind:?}");
+        }
     }
 
     /// `startSmallBatchRetry` (upstream SetupParallelEvalPolicy): once; misses cleared, the
