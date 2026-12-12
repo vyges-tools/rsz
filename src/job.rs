@@ -1021,7 +1021,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 let mut design = crate::odb_design::OdbRemoval::new(&mut db, &libs, &m, pins);
                 let o = crate::remove_buffers::remove_buffers(&mut design, &args)?;
                 for l in &o.lines {
-                    say(&json!(l));
+                    crate::live::say(&json!(l));
                 }
                 removals.push(o);
                 if let Some(path) = step["write_def"].as_str() {
@@ -1291,7 +1291,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         repair_progress.extend(find_resize_slacks_violation_counters(o));
                     } else {
                         for l in &table {
-                            say(&json!(l));
+                            crate::live::say(&json!(l));
                         }
                     }
                 }
@@ -2032,6 +2032,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                             }
                         };
                         let pa = crate::repair_setup::PowerArgs { percent: a.recover_power_percent as f32, verbose: a.verbose, max_area };
+                        crate::live::start(timing_runs.prefix.iter().cloned());
                         let r = crate::repair_setup::recover_power(&ctx, &mut design, &pa);
                         carried = Some(std::mem::take(&mut design.parasitics));
                         let o = match r {
@@ -2098,6 +2099,10 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                             },
                         };
                         let hctx = crate::repair_hold::HoldCtx { libs: &libs, masters: &m, site_heights: &site_heights, dont_use: &dont_use, tgt_slews, time_scale, debug: &debug_levels };
+                        // RSZ-0226: logged before `repair_hold` runs.
+                        // RSZ-3244 (the Tcl's argument check) before it, once per command.
+                        let head: Vec<String> = rt::effort_warning(&a).filter(|_| !hold_part).into_iter().chain(a.skip_crpr.then(|| "[INFO RSZ-0226] CRPR disabled during hold repair.".to_string())).collect();
+                        crate::live::start(timing_runs.prefix.iter().chain(&head).cloned());
                         let r = crate::repair_setup::repair_hold(&ctx, &hctx, &mut design, &ha);
                         carried = Some(std::mem::take(&mut design.parasitics));
                         let o = match r {
@@ -2115,9 +2120,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                             text.push_str(&(all.join("\n") + "\n"));
                             std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?;
                         }
-                        // RSZ-0226: logged before `repair_hold` runs.
-                        // RSZ-3244 (the Tcl's argument check) before it, once per command.
-                        let lines: Vec<String> = rt::effort_warning(&a).filter(|_| !hold_part).into_iter().chain(a.skip_crpr.then(|| "[INFO RSZ-0226] CRPR disabled during hold repair.".to_string())).chain(o.lines).collect();
+                        let lines: Vec<String> = head.into_iter().chain(o.lines).collect();
                         timing_runs.push(json!({ "hold": true, "lines": lines, "endpoints": ends.len(), "violating_endpoints": o.violating, "inserted": o.inserted, "resized": o.resized, "stopped": o.stopped, "error": o.error }));
                         if let Some(why) = o.stopped {
                             timing_stop = Some(why);
@@ -2154,6 +2157,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         let with_slacks = args.iter().any(|x| x == "-vyges_resize_slacks");
                         let user_pin = (pin != "NULL").then_some(pin.as_str());
                         let mut slacks = None;
+                        crate::live::start(timing_runs.prefix.iter().cloned());
                         let r = if with_slacks {
                             crate::repair_setup::fully_rebuffer_with_slacks(&ctx, &mut design, &a, user_pin).map(|(o, s)| {
                                 slacks = Some(s);
@@ -2188,6 +2192,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                         crate::stage("rt:design_dropped");
                         continue;
                     }
+                    crate::live::start(timing_runs.prefix.iter().chain(&lines).cloned());
                     let r = crate::repair_setup::repair_setup(&ctx, &mut design, &a);
                     carried = Some(std::mem::take(&mut design.parasitics));
                     let mut o = match r {
@@ -2342,7 +2347,7 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
     if !notes.is_empty() {
         notes.dedup();
         for n in &notes {
-            say(n);
+            crate::live::say(n);
         }
         report["notes"] = json!(notes);
     }
@@ -2422,8 +2427,8 @@ fn group_row0(violating: &[crate::repair_timing::Point], group_ends: &[crate::re
     lines
 }
 
-/// The run records a repair command leaves in the report. Each run's `lines` are printed as it is
-/// recorded — where the reference's logger writes them, in command order — and kept for the report.
+/// The run records a repair command leaves in the report. Each run's `lines` are kept for the report;
+/// those the repair did not print as it made them ([`crate::live`]) are printed as it is recorded.
 /// `prefix`: the lines the command printed before its run's own (the Tcl's RSZ-0227 warning),
 /// which the next run pushed takes first.
 #[derive(Default)]
@@ -2439,8 +2444,9 @@ impl Runs {
             lines.extend(run["lines"].as_array().cloned().unwrap_or_default());
             run["lines"] = Value::from(lines);
         }
+        let mut printed = crate::live::take();
         for l in run["lines"].as_array().into_iter().flatten() {
-            say(l);
+            printed.rest(l);
         }
         self.runs.push(run);
     }
@@ -2474,32 +2480,6 @@ fn inert_fanout_limit(limit: Option<f32>, libs: &Libs) -> Option<Value> {
             "set_max_fanout {limit}: no library read gives a fanout_load or a default_fanout_load, so every load counts 0 and the limit never acts")
         })
     })
-}
-
-/// One line on the terminal: a coded one — `"[INFO RSZ-0100] …"` or `{code, severity, message}` —
-/// as its event (text mode prints the reference form once); any other as itself.
-fn say(line: &Value) {
-    use vyges_events::{emit, Event, Severity};
-    let sev = |s: &str| match s {
-        "WARNING" | "warning" => Severity::Warn,
-        "ERROR" | "error" => Severity::Error,
-        _ => Severity::Info,
-    };
-    if let (Some(code), Some(msg)) = (line["code"].as_str(), line["message"].as_str()) {
-        emit(&Event::new("vyges-rsz", sev(line["severity"].as_str().unwrap_or("info")), msg.to_string()).with_code(code));
-        return;
-    }
-    let Some(text) = line.as_str() else { return };
-    let coded = text.strip_prefix('[').and_then(|r| r.split_once("] ")).and_then(|(tag, msg)| tag.split_once(' ').map(|(s, c)| (s, c, msg)));
-    match coded {
-        Some((s, code, msg)) => emit(&Event::new("vyges-rsz", sev(s), msg.to_string()).with_code(code)),
-        None => {
-            if !vyges_events::text_mode() {
-                emit(&Event::new("vyges-rsz", Severity::Info, text.to_string()));
-            }
-            eprintln!("{text}");
-        }
-    }
 }
 
 /// The group paths `order` names, put back in their slots in `order`'s order (their creation

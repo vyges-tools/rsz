@@ -753,7 +753,6 @@ pub struct TimerLog {
 /// What a journal level puts back on undo besides the database (the netlist is read from the
 /// database again, as the timer's network reads it live).
 pub struct JournalState {
-    pub parasitics: SceneParasitics,
     pub invalid: BTreeSet<String>,
     pub sdc_nets: BTreeSet<String>,
 }
@@ -1669,6 +1668,8 @@ impl CliDesign<'_> {
         // An undo can bring back what the held skips no longer describe: computed again.
         self.skips = None;
         let s = self.journal.pop().ok_or("undoEco without beginEco")?;
+        // the estimates stand: a restored net is estimated again from its restored guides
+        self.parasitics.commit();
         self.sdc_nets = s.sdc_nets;
         self.refresh()?;
         self.undoing = true;
@@ -2179,7 +2180,8 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
             vyges_grt::global_route::begin_eco(&mut gr.after);
             gr_trace(&format!("VYGR|eco|begin|{}", gr.after.eco.len()));
         }
-        self.journal.push(JournalState { parasitics: self.parasitics.clone(), invalid: self.invalid.clone(), sdc_nets: self.sdc_nets.clone() });
+        self.parasitics.begin();
+        self.journal.push(JournalState { invalid: self.invalid.clone(), sdc_nets: self.sdc_nets.clone() });
         Ok(())
     }
 
@@ -2189,6 +2191,7 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
             vyges_grt::global_route::commit_eco(&mut gr.after);
             gr_trace(&format!("VYGR|eco|commit|{}", gr.after.eco.len()));
         }
+        self.parasitics.commit();
         self.journal.pop();
         Ok(())
     }
@@ -2205,7 +2208,7 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
         // An undo can bring back what the held skips no longer describe: computed again.
         self.skips = None;
         let s = self.journal.pop().ok_or("undoEco without beginEco")?;
-        self.parasitics = s.parasitics;
+        self.parasitics.restore();
         self.invalid = s.invalid;
         self.sdc_nets = s.sdc_nets;
         self.refresh()?;

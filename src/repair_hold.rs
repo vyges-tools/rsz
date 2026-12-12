@@ -87,8 +87,10 @@ pub struct HoldOutcome {
 }
 
 impl HoldOutcome {
-    fn report(&mut self, line: String) {
+    pub fn report(&mut self, line: String) {
         self.trace.push(line.clone());
+        #[cfg(feature = "cli")]
+        crate::live::line(&line);
         self.lines.push(line);
     }
 }

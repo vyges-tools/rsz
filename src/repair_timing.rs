@@ -723,6 +723,11 @@ pub fn worst_slack(endpoints: &[Point]) -> (f32, Option<&Point>) {
     (worst, at)
 }
 
+/// [`worst_slack`] of the endpoints' own slacks alone, in the timer's order.
+pub fn worst_of(slacks: impl Iterator<Item = f32>) -> f32 {
+    slacks.fold(SLACK_INIT, |worst, s| if !fuzzy::equal(s, SLACK_INIT) && fuzzy::less(s, worst) { s } else { worst })
+}
+
 /// `Search::totalNegativeSlack`: every endpoint's slack below zero, summed in double.
 pub fn total_negative_slack(endpoints: &[Point]) -> f32 {
     let mut tns = 0.0f64;
@@ -865,6 +870,17 @@ pub fn timing_points(g: &vyges_sta::graph::Graph<'_>, search: &vyges_sta::search
 
 #[cfg(test)]
 mod tests {
+    /// Rule (`Search::worstSlack`): a slack no nearer than the fuzzy step does not replace the worst,
+    /// and an unconstrained endpoint does not count. The read without names gives the list's answer.
+    #[test]
+    fn the_worst_of_the_slacks_alone_is_the_worst_of_the_points() {
+        let sets: [&[f32]; 4] = [&[], &[SLACK_INIT, SLACK_INIT], &[0.3, SLACK_INIT, -0.2, -0.200_000_02, 0.1], &[1e-9, -2e-9, -2e-9]];
+        for slacks in sets {
+            let points: Vec<Point> = slacks.iter().map(|&s| Point { pin: String::new(), slack: 0.0, wns_slack: s }).collect();
+            assert_eq!(worst_of(slacks.iter().copied()).to_bits(), worst_slack(&points).0.to_bits(), "{slacks:?}");
+        }
+    }
+
     /// Upstream rule (`Resizer::makeBufferedNet` under `ParasiticsSrc::kNone` returns no tree, and
     /// `estimateWireParasitic` makes nothing): with no estimate the repair is modelled only for a
     /// setup-only legacy run whose `-sequence` holds sizing moves alone.

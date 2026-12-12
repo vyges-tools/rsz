@@ -394,6 +394,9 @@ struct Timer<'n> {
     held: Option<HeldTiming<'n>>,
     /// The decision trace's length when the update ran (for `VYGES_RSZ_INC_TRACE`).
     trace_at: usize,
+    /// How many times the graphs were made, not edited in place: a vertex id read off a graph
+    /// stands while this does.
+    builds: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The scenes' graphs, clock pins and searches as the last update left them, edited in place by the
@@ -423,7 +426,7 @@ impl<'n> Timer<'n> {
         if let Some(l) = levels {
             inc.levels = l.iter().map(|(k, v)| (inc.intern(k), *v)).collect();
         }
-        Ok(Timer { inc: vec![inc; scenes], holding: false, held: None, trace_at: 0 })
+        Ok(Timer { inc: vec![inc; scenes], holding: false, held: None, trace_at: 0, builds: Default::default() })
     }
 
     /// From here each update keeps its graphs and searches for the next, and the design its
@@ -807,7 +810,10 @@ fn brought_on<'n>(ctx: &Ctx<'n>, design: &dyn Design, timer: &mut Timer<'n>, edi
     };
     let mut b = match held {
         Some(b) => b,
-        None => built(ctx, design, timer.inc.len())?,
+        None => {
+            timer.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            built(ctx, design, timer.inc.len())?
+        }
     };
     for (gk, inc) in b.graphs.iter_mut().zip(timer.inc.iter_mut()) {
         inc_prepare(ctx, design, gk, inc, edits)?;
@@ -2790,8 +2796,15 @@ pub fn repair_hold(ctx: &Ctx<'_>, hctx: &crate::repair_hold::HoldCtx<'_>, design
     let initial_area = design.design_area();
     // `setMaxUtilization`: the core area times the fraction; 0 (no limit) without one.
     let max_area = ha.max_utilization.map_or(0.0, |u| design.core_area() * u);
-    let mut h = HoldRepair { ctx, hctx, ha, design, timer, out: crate::repair_hold::HoldOutcome::default(), inserted: 0, resized: 0, initial_area, max_buffer_count: 0, design_area: initial_area, max_area, clk_tree_pins: None, ends1: None };
-    h.run()?;
+    let mut h = HoldRepair { ctx, hctx, ha, design, timer, out: crate::repair_hold::HoldOutcome::default(), inserted: 0, resized: 0, initial_area, max_buffer_count: 0, design_area: initial_area, max_area, clk_tree_pins: None, ends1: None, end_vertices: (0, Vec::new()) };
+    // One graph and one search per scene, edited as the design is: each buffer asks the timer some
+    // ten times, and making the graph again cost the whole design every time. The design goes back
+    // in the database's order on a stop too.
+    h.timer.hold(h.design)?;
+    let done = h.run();
+    let finished = h.timer.finish(h.design);
+    done?;
+    finished?;
     h.out.inserted = h.inserted;
     h.out.resized = h.resized;
     Ok(h.out)
@@ -2820,6 +2833,10 @@ struct HoldRepair<'c, 'd> {
     clk_tree_pins: Option<BTreeSet<String>>,
     /// Under -path_group, `ends1`: the endpoints the call repairs (fixed at its start).
     ends1: Option<BTreeSet<String>>,
+    /// The endpoints, scene 0's vertices in order, and the [`Timer::builds`] they were read at: a
+    /// hold buffer goes between a driver and its loads, so it neither is an endpoint nor makes or
+    /// unmakes one, and neither does its undo or its resize.
+    end_vertices: (u64, Vec<usize>),
 }
 
 /// A fanout of a driver on a hold path, as `repairEndHold` reads it.
@@ -2860,8 +2877,7 @@ impl HoldRepair<'_, '_> {
     }
 
     fn report(&mut self, line: String) {
-        self.out.trace.push(line.clone());
-        self.out.lines.push(line);
+        self.out.report(line);
     }
 
     fn ds(&self, v: f32) -> String {
@@ -2886,7 +2902,7 @@ impl HoldRepair<'_, '_> {
             Ok(ends
                 .iter()
                 .map(|p| {
-                    let v = (0..g.vertices.len()).position(|x| g.vname(x) == p.pin).expect("an endpoint vertex");
+                    let v = crate::timing::first_vertex_named(g, &p.pin).expect("an endpoint vertex");
                     // `isClock(pin) && !vertex->hasChecks()` (upstream 28e3110e528): a clock-network
                     // pin that is no timing check's data pin; a register D pin sampling a clock used
                     // as data is a real hold endpoint.
@@ -2929,24 +2945,48 @@ impl HoldRepair<'_, '_> {
 
     /// `Sta::worstSlack(max)` (over every scene).
     fn setup_wns(&mut self) -> Result<f32, Stop> {
-        let ctx = self.ctx;
-        self.query_all(|gs, ss, cs| Ok(worst_slack(&setup_ends(ctx, gs, ss, cs)?).0))
+        self.worst_setup(|_| Ok(())).map(|(wns, ())| wns)
     }
 
     /// `Sta::worstSlack(max)` and `Sta::slew(pin, riseFall, scenes, max)` (the largest max slew
     /// over every scene) together.
     fn setup_wns_and_slew(&mut self, pin: &str) -> Result<(f32, f32), Stop> {
-        let ctx = self.ctx;
-        let pin = pin.to_string();
-        self.query_all(move |gs, ss, cs| {
-            let ends = setup_ends(ctx, gs, ss, cs)?;
+        self.worst_setup(|gs| {
             let mut slew = -INF;
             for g in gs {
-                let v = (0..g.vertices.len()).position(|x| g.vname(x) == pin).ok_or_else(|| timer_stop(format!("{pin}: not in the timing graph")))?;
+                let v = crate::timing::first_vertex_named(g, pin).ok_or_else(|| timer_stop(format!("{pin}: not in the timing graph")))?;
                 slew = crate::rebuffer::std_max(slew, crate::rebuffer::std_max(g.slew[v][0][MAX], g.slew[v][1][MAX]));
             }
-            Ok((worst_slack(&ends).0, slew))
+            Ok(slew)
         })
+    }
+
+    /// `Sta::worstSlack(max)` ([`worst_slack`] of [`setup_ends`]), and `read` of the same graphs.
+    /// In one scene the endpoints are kept between reads and no name is made: it is asked three
+    /// times a buffer, and the list was a pass over every vertex each time.
+    fn worst_setup<R>(&mut self, read: impl FnOnce(&[Graph<'_>]) -> Result<R, Stop>) -> Result<(f32, R), Stop> {
+        let ctx = self.ctx;
+        let builds = self.timer.builds.clone();
+        let check = self.timer.held_check();
+        let (mut at, mut ends) = std::mem::take(&mut self.end_vertices);
+        let (wns, r) = self.query_all(|gs, ss, cs| {
+            let wns = if gs.len() == 1 {
+                let (g, s) = (&gs[0], &ss[0]);
+                let walk = || (0..g.vertices.len()).filter(|&v| s.is_endpoint(v)).collect::<Vec<_>>();
+                let now = builds.load(std::sync::atomic::Ordering::Relaxed);
+                if at != now {
+                    (at, ends) = (now, walk());
+                } else if check && ends != walk() {
+                    return Err(Stop::refused("RSZ-EDIT", "a hold buffer moved an endpoint".into()));
+                }
+                crate::repair_timing::worst_of(ends.iter().map(|&v| s.wns_slack(v, true)))
+            } else {
+                worst_slack(&setup_ends(ctx, gs, ss, cs)?).0
+            };
+            Ok((wns, read(gs)?))
+        })?;
+        self.end_vertices = (at, ends);
+        Ok((wns, r))
     }
 
     /// `printProgress(iteration, force, end)`; the timer is read only when a row prints.
@@ -3083,7 +3123,7 @@ impl HoldRepair<'_, '_> {
         let want_tree = self.clk_tree_pins.is_none();
         let group = self.ctx.path_group.map(|n| crate::path_group::sta_group_name(n).to_string());
         self.query_all(move |gs, ss, cs| {
-            let Some(v0) = (0..gs[0].vertices.len()).position(|x| gs[0].vname(x) == end) else { return Ok(None) };
+            let Some(v0) = crate::timing::first_vertex_named(&gs[0], &end) else { return Ok(None) };
             // Under -path_group `findWorstSlackPath` is the group's worst end there
             // (`worstGroupEnd`, one scene): the endpoint is here for the group's slack, which its
             // worst hold path need not carry.
@@ -3101,7 +3141,7 @@ impl HoldRepair<'_, '_> {
                 // (`vertexWorstSlackPath`, `findWorstSlackPath`'s fallback).
                 Some(None) | None => {
                     for (k, (gk, sk)) in gs.iter().zip(ss).enumerate() {
-                        let Some(u) = (0..gk.vertices.len()).position(|x| gk.vname(x) == end) else { continue };
+                        let Some(u) = crate::timing::first_vertex_named(gk, &end) else { continue };
                         for p in sk.paths[u].iter().filter(|p| p.tag.mm == MIN) {
                             let slack = p.arrival - p.required;
                             if fuzzy::less(slack, min_slack) {
@@ -3146,7 +3186,7 @@ impl HoldRepair<'_, '_> {
         let libs = self.ctx.libs;
         self.query_all(move |gs, ss, _| {
             let g = &gs[0];
-            let v = (0..g.vertices.len()).position(|x| g.vname(x) == drvr).ok_or_else(|| timer_stop(format!("{drvr}: not in the timing graph")))?;
+            let v = crate::timing::first_vertex_named(g, &drvr).ok_or_else(|| timer_stop(format!("{drvr}: not in the timing graph")))?;
             let mut out = Vec::new();
             for &e in &g.out_edges[v] {
                 if g.is_check(e) || matches!(edge_arc_set(g, e).map(|a| a.role), Some(Role::LatchDtoQ)) {
@@ -3331,15 +3371,17 @@ impl HoldRepair<'_, '_> {
     /// `checkMaxSlewCap(drvr)`: the capacitance check, then the slew check, then the loads'
     /// slews — each `slack / limit` (`float`) at least 0.2, the first two only when a limit exists.
     fn check_max_slew_cap(&mut self, drvr: &str) -> Result<bool, Stop> {
-        let drvr = drvr.to_string();
         let ctx = self.ctx;
-        let info = self.design.net_info().clone();
+        let edits = self.design.take_timer_edits();
+        self.timer.trace_at = self.out.trace.len();
+        // the design's own tables, read in place: a copy of them was the whole design per buffer
         let d = self.design.as_design();
-        let parasitics: Vec<HashMap<String, vyges_sta::graph::NetParasitics>> = (0..self.timer.inc.len()).map(|k| d.parasitics(k).clone()).collect();
+        let info = d.net_info();
+        let parasitics: Vec<&HashMap<String, vyges_sta::graph::NetParasitics>> = (0..self.timer.inc.len()).map(|k| d.parasitics(k)).collect();
         // `checkMaxSlewCap`: `checkCapacitance` / `checkSlew` over `scenes()`, in scene 0's vertices.
-        self.query_all(move |gs, ss, cs| {
+        timed_all(ctx, d, &mut self.timer, edits, |gs, ss, cs| {
             let (g, clocks) = (&gs[0], &cs[0]);
-            let v = (0..g.vertices.len()).position(|x| g.vname(x) == drvr).ok_or_else(|| timer_stop(format!("{drvr}: not in the timing graph")))?;
+            let v = crate::timing::first_vertex_named(g, drvr).ok_or_else(|| timer_stop(format!("{drvr}: not in the timing graph")))?;
             let sc = crate::timing::Scenes::new(gs);
             const RATIO: f32 = 0.2;
             let (_, limit, slack, _, corner) = crate::timing::check_capacitance(&sc, v, &parasitics, clocks, ctx.limits);
@@ -3352,7 +3394,7 @@ impl HoldRepair<'_, '_> {
                 }
             }
             // `checkLoadSlews`: `check_clks = haveClkSlewLimits()`, the loads' clocks from the search.
-            let l = crate::timing::check_load_slews(&sc, &info, v, ctx.limits, clocks, 0.0, Some(ss));
+            let l = crate::timing::check_load_slews(&sc, info, v, ctx.limits, clocks, 0.0, Some(ss));
             Ok(l.slack / l.limit >= RATIO)
         })
     }
@@ -3364,12 +3406,12 @@ impl HoldRepair<'_, '_> {
 fn resize_to_target_slew(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, r: &crate::design::Repeater, cell: &str) -> Result<bool, Stop> {
     design.ensure_wire_parasitic(&r.out_net).map_err(|e| Stop::error("RSZ-EST", e))?;
     let d = design.as_design();
-    let nl = d.netlist().clone();
     let k = ctx.sizing.tgt_scene;
-    let par = d.parasitics(k).clone();
-    let graph = crate::repair_design::timer_graph(ctx.libs, k, &nl, ctx.env, ctx.master_pins)?;
-    let v = (0..graph.vertices.len()).position(|x| graph.vname(x) == r.output).ok_or_else(|| Stop::error("RSZ-INSERT", format!("{}: not in the timing graph", r.output)))?;
-    let load_cap = graph.load_cap(v, &par);
+    let load_cap = {
+        let graph = crate::repair_design::timer_graph(ctx.libs, k, d.netlist(), ctx.env, ctx.master_pins)?;
+        let v = (0..graph.vertices.len()).position(|x| graph.vname_is(x, &r.output)).ok_or_else(|| Stop::error("RSZ-INSERT", format!("{}: not in the timing graph", r.output)))?;
+        graph.load_cap(v, d.parasitics(k))
+    };
     if load_cap > 0.0 {
         let target = ctx.sizing.find_target_cell(cell, load_cap, false)?;
         if target != cell {
@@ -3606,6 +3648,8 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
 impl Repair<'_, '_> {
     fn report(&mut self, line: String) {
         self.out.trace.push(line.clone());
+        #[cfg(feature = "cli")]
+        crate::live::line(&line);
         self.out.lines.push(line);
     }
 

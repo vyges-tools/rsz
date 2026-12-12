@@ -125,6 +125,8 @@ pub mod env;
 pub mod fanout;
 #[cfg(feature = "cli")]
 pub mod job;
+#[cfg(feature = "cli")]
+pub mod live;
 pub mod max_wire_length;
 #[cfg(feature = "cli")]
 pub mod odb_design;

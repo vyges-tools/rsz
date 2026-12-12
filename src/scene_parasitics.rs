@@ -20,6 +20,19 @@ pub struct SceneParasitics {
     maps: Vec<NetMap>,
     /// Each scene's map in `maps`.
     slot: Vec<usize>,
+    /// The open journal levels, outermost first ([`SceneParasitics::begin`]).
+    undo: Vec<Level>,
+}
+
+/// What a journal level's undo puts back. A trial move rewrites a few nets, so the level holds
+/// those; a copy of every net's parasitics per move was most of a repair's time on a large design.
+#[derive(Debug, Clone, Default)]
+struct Level {
+    /// The slots at the level's start, and how many maps there were (a split adds maps after them).
+    slot: Vec<usize>,
+    maps: usize,
+    /// Per net written since, its value in each map before the first write.
+    old: HashMap<String, Vec<Option<NetParasitics>>>,
 }
 
 impl SceneParasitics {
@@ -41,7 +54,7 @@ impl SceneParasitics {
     /// Scene `k` reads `maps[slot[k]]` (scenes given one map read alike by construction).
     pub fn from_slots(maps: Vec<NetMap>, slot: Vec<usize>) -> SceneParasitics {
         assert!(slot.iter().all(|&s| s < maps.len()), "every scene's map is one of the maps");
-        SceneParasitics { maps, slot }
+        SceneParasitics { maps, slot, undo: Vec::new() }
     }
 
     /// The number of scenes.
@@ -63,8 +76,49 @@ impl SceneParasitics {
         &self.maps[self.slot[k]]
     }
 
+    /// A journal level starts: [`SceneParasitics::restore`] comes back to here.
+    pub fn begin(&mut self) {
+        self.undo.push(Level { slot: self.slot.clone(), maps: self.maps.len(), old: HashMap::new() });
+    }
+
+    /// The innermost level's writes stand; the level around it can still undo them.
+    pub fn commit(&mut self) {
+        let Some(inner) = self.undo.pop() else { return };
+        if let Some(outer) = self.undo.last_mut() {
+            for (net, old) in inner.old {
+                outer.old.entry(net).or_insert(old);
+            }
+        }
+    }
+
+    /// The innermost level's writes undone: every scene reads what it read at its start.
+    pub fn restore(&mut self) {
+        let Some(level) = self.undo.pop() else { return };
+        self.maps.truncate(level.maps);
+        self.slot = level.slot;
+        for (net, old) in level.old {
+            // a value past `maps` is of a map split off since
+            for (m, was) in self.maps.iter_mut().zip(old) {
+                match was {
+                    Some(p) => m.insert(net.clone(), p),
+                    None => m.remove(&net),
+                };
+            }
+        }
+    }
+
+    /// `net` is about to be written: its values kept for the innermost level's undo.
+    fn keep(&mut self, net: &str) {
+        if let Some(level) = self.undo.last_mut() {
+            if !level.old.contains_key(net) {
+                level.old.insert(net.to_string(), self.maps.iter().map(|m| m.get(net).cloned()).collect());
+            }
+        }
+    }
+
     /// `net`'s parasitics gone from every scene.
     pub fn remove(&mut self, net: &str) {
+        self.keep(net);
         for m in &mut self.maps {
             m.remove(net);
         }
@@ -72,6 +126,7 @@ impl SceneParasitics {
 
     /// `p` as `net`'s parasitics in every scene.
     pub fn insert_all(&mut self, net: &str, p: &NetParasitics) {
+        self.keep(net);
         for m in &mut self.maps {
             m.insert(net.to_string(), p.clone());
         }
@@ -81,6 +136,7 @@ impl SceneParasitics {
     /// values are split first, so each reads its own.
     pub fn set(&mut self, net: &str, per_scene: Vec<Option<NetParasitics>>) {
         assert_eq!(per_scene.len(), self.slot.len(), "one value per scene");
+        self.keep(net);
         for k in 1..self.slot.len() {
             let s = self.slot[k];
             if let Some(j) = (0..k).find(|&j| self.slot[j] == s) {
@@ -194,5 +250,52 @@ mod tests {
         assert_eq!(t.scene(1), &map(1.0), "a shared map taken by one scene stays the other's");
         assert_eq!(shared.clone().into_scene(1), map(1.0));
         assert_eq!(shared.into_scenes(), vec![map(1.0), map(1.0)]);
+    }
+
+    /// Rule (`journalBegin` / `journalEnd` / `journalRestore`, nested): an undo puts back exactly
+    /// what stood at its level's start. The log is held to what a whole copy would give back, over
+    /// every kind of write, a split of two scenes' map included.
+    #[test]
+    fn an_undo_gives_back_what_a_copy_would() {
+        let nets = ["a", "b", "c", "d", "e"];
+        let read = |s: &SceneParasitics| -> Vec<NetMap> { (0..s.len()).map(|k| s.scene(k).clone()).collect() };
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..300 {
+            let mut s = SceneParasitics::new(vec![map(1.0), map(1.0), map(3.0)]);
+            let mut copies: Vec<Vec<NetMap>> = Vec::new();
+            for _ in 0..40 {
+                let net = nets[next(5) as usize];
+                match next(7) {
+                    0 => {
+                        s.begin();
+                        copies.push(read(&s));
+                    }
+                    1 => {
+                        s.commit();
+                        copies.pop();
+                    }
+                    2 => {
+                        s.restore();
+                        if let Some(was) = copies.pop() {
+                            assert_eq!(read(&s), was);
+                        }
+                    }
+                    3 => s.remove(net),
+                    4 => s.insert_all(net, &p(next(9) as f32)),
+                    _ => {
+                        let v = (0..3).map(|_| (next(4) > 0).then(|| p(next(3) as f32))).collect();
+                        s.set(net, v);
+                    }
+                }
+            }
+            while let Some(was) = copies.pop() {
+                s.restore();
+                assert_eq!(read(&s), was);
+            }
+        }
     }
 }
