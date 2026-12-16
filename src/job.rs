@@ -703,9 +703,9 @@ pub fn run_levels(job: &Value, db: Db, levels: Option<Levels>) -> Result<(Value,
                 liberty.read(&text).map_err(|e| format!("{path}: {e}"))?;
                 let group = vyges_sta::liberty_parse::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                 // A model's value is scaled by the library's k_ factors at the operating
-                // conditions; only an unscaled library is modelled.
-                if group.simple.iter().any(|(n, _)| n.starts_with("k_")) || group.groups_of("scaling_factors").next().is_some() {
-                    return Err(format!("{path}: liberty k_ scale factors are not modelled"));
+                // conditions; only a library they leave unscaled is modelled.
+                if !group.scale_factors_are_one() {
+                    return Err(format!("{path}: liberty k_ scale factors that change a value are not modelled"));
                 }
                 let lib = Library::read(&group).map_err(|e| format!("{path}: {e} (not modelled)"))?;
                 if !libs.scene_libs.is_empty() {
