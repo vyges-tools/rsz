@@ -488,7 +488,7 @@ fn snapshot<'n>(ctx: &Ctx<'n>, design: &dyn Design, want: &[String], timer: &mut
                 let paths: HashMap<String, (usize, usize)> = group_ends.iter().map(|e| (gs[0].vname(e.vertex), (e.vertex, e.path))).collect();
                 // `startpointInGroup`: every startpoint when the group starts anywhere (`kAny`).
                 let side = crate::path_group::group_starts_at_input(name);
-                let starts: Vec<Point> = starts.into_iter().filter(|p| side.is_none_or(|from_inputs| (0..gs[0].vertices.len()).position(|x| gs[0].vname(x) == p.pin).is_some_and(|v| (gs[0].is_port(v) && gs[0].vertices[v].is_driver) == from_inputs))).collect();
+                let starts: Vec<Point> = starts.into_iter().filter(|p| side.is_none_or(|from_inputs| crate::timing::first_vertex_named(&gs[0], &p.pin).is_some_and(|v| (gs[0].is_port(v) && gs[0].vertices[v].is_driver) == from_inputs))).collect();
                 (points, starts, paths)
             }
         };
@@ -517,7 +517,7 @@ fn snapshot<'n>(ctx: &Ctx<'n>, design: &dyn Design, want: &[String], timer: &mut
             // the earlier scene on a tie; the path is expanded in its own scene.
             let mut best: Option<(usize, usize, f32)> = None;
             for k in 0..gs.len() {
-                let Some(v) = (0..gs[k].vertices.len()).position(|x| gs[k].vname(x) == n) else { continue };
+                let Some(v) = crate::timing::first_vertex_named(&gs[k], &n) else { continue };
                 let worst = ss[k].paths[v].iter().filter(|p| p.tag.mm == MAX).map(|p| p.required - p.arrival).fold(None, |m: Option<f32>, s| match m {
                     Some(m) if !fuzzy::less(s, m) => Some(m),
                     _ => Some(s),
@@ -1109,8 +1109,8 @@ fn view_of_chain(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[B
         all_parasitics = (0..gs.len()).map(|k| design.parasitics(k).clone()).collect();
         &all_parasitics
     };
-    let ideal0: BTreeSet<usize> = if scene == 0 { ideal.clone() } else { ideal.iter().filter_map(|&u| (0..gs[0].vertices.len()).position(|x| gs[0].vname(x) == g.vname(u) && gs[0].vertices[x].is_driver == g.vertices[u].is_driver)).collect() };
-    let to_scene0 = |u: usize| if scene == 0 { Some(u) } else { (0..gs[0].vertices.len()).position(|x| gs[0].vname(x) == g.vname(u) && gs[0].vertices[x].is_driver == g.vertices[u].is_driver) };
+    let ideal0: BTreeSet<usize> = if scene == 0 { ideal.clone() } else { ideal.iter().filter_map(|&u| crate::timing::vertex_named(&gs[0], &g.vname(u), g.vertices[u].is_driver)).collect() };
+    let to_scene0 = |u: usize| if scene == 0 { Some(u) } else { crate::timing::vertex_named(&gs[0], &g.vname(u), g.vertices[u].is_driver) };
     let mut stages = Vec::with_capacity(n);
     for (i, (v, p)) in chain.iter().enumerate() {
         let vx = &g.vertices[*v];
@@ -1957,10 +1957,11 @@ fn fanout_slacks(gs: &[Graph<'_>], scene: usize, drvr: usize, rf: usize, split: 
     // `Sta::slack(vertex, rf, scenes_, max)`: over the vertex's paths of every scene, the fuzzily
     // least (`delayLess`); a scene's paths after the earlier scene's, so a tie keeps the earlier.
     let slack_at = |v: usize, rf: Option<usize>| {
-        let vx = &g.vertices[v];
+        let (vx, name) = (&g.vertices[v], g.vname(v));
         let mut s = INF;
         for (gk, sk) in gs.iter().zip(ss) {
-            let Some(u) = (0..gk.vertices.len()).position(|x| gk.vname(x) == g.vname(v) && gk.vertices[x].is_driver == vx.is_driver) else { continue };
+            // by the name index: a pass over every vertex per fan-out was most of a long repair's time
+            let Some(u) = crate::timing::vertex_named(gk, &name, vx.is_driver) else { continue };
             for p in sk.paths[u].iter().filter(|p| p.tag.mm == MAX && rf.is_none_or(|r| p.tag.rf == r)) {
                 let x = p.required - p.arrival;
                 if fuzzy::less(x, s) {
@@ -3625,7 +3626,7 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
             for (v, _) in gs[0].vertices.iter().enumerate() {
                 let mut slack = [vyges_sta::search::INF_SLACK; 2];
                 for (k, s) in ss.iter().enumerate() {
-                    let vk = if k == 0 { Some(v) } else { (0..gs[k].vertices.len()).position(|x| gs[k].vname(x) == gs[0].vname(v)) };
+                    let vk = if k == 0 { Some(v) } else { crate::timing::first_vertex_named(&gs[k], &gs[0].vname(v)) };
                     let Some(vk) = vk else { continue };
                     for (rf, sl) in slack.iter_mut().enumerate() {
                         *sl = sl.min(s.slack_of(vk, MAX, Some(rf)));

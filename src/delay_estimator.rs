@@ -401,7 +401,7 @@ impl Reader<'_, '_> {
 
     /// The vertex of pin `name` (a driver or a load, as asked).
     fn vertex_of(&self, name: &str, driver: bool) -> Option<usize> {
-        (0..self.g.vertices.len()).position(|x| self.g.vname(x) == name && self.g.vertices[x].is_driver == driver)
+        crate::timing::vertex_named(self.g, name, driver)
     }
 
     /// `GraphDelayCalc::edgeFromSlew`: the ideal clock's slew (`idealClkSlew`: its
