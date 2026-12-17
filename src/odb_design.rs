@@ -87,6 +87,8 @@ pub struct CliDesign<'a> {
     /// The estimator's clock nets and constant pins, held across per-net estimates (see
     /// [`HeldSkips`]); `None` until the next estimate computes them again.
     pub skips: Option<HeldSkips>,
+    /// The walks so far ([`HeldSkips::made`]).
+    pub skips_made: u64,
     /// `Resizer::design_area_`: the area `overMaxArea` reads. `initDesignArea` counts it; each
     /// edit moves it by its masters' areas, each narrowed to `float` (`designAreaIncr`).
     pub area: f64,
@@ -99,7 +101,7 @@ pub struct CliDesign<'a> {
 /// each is a whole-design walk, and a repair estimates one net per edit. An edit can change them
 /// only through a net already in them — a buffer inserted on a non-constant, non-clock net is itself
 /// neither, a resize keeps the function — so the held sets are dropped when an edit names a
-/// constant pin's net (`nets`), and on any journal undo.
+/// constant pin's net (`nets`), and by a journal undo when they were made since the level began.
 ///
 /// 🔑 An edit naming only a CLOCK net keeps the constants: every resizer edit keeps each pin's
 /// logic value (a buffer, a resize, a clone), and a non-constant net's new pins hold none, so only
@@ -115,6 +117,8 @@ pub struct HeldSkips {
     pub clock_nets: std::collections::HashSet<String>,
     /// An edit named a clock net since the clock network was walked.
     pub clock_stale: bool,
+    /// Which walk made them (a count).
+    pub made: u64,
 }
 
 /// Does an estimate walk a stale clock network again? Only when some clock is ideal: the walk
@@ -304,7 +308,7 @@ mod held_skips_tests {
     fn a_clock_net_edit_keeps_the_constants_a_constant_net_edit_drops_both() {
         use super::{HeldSkips, SkipsTouch};
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
-        let h = HeldSkips { skips: Default::default(), nets: set(&["const0", "gclk"]), clock_nets: set(&["clk", "gclk"]), clock_stale: false };
+        let h = HeldSkips { skips: Default::default(), nets: set(&["const0", "gclk"]), clock_nets: set(&["clk", "gclk"]), clock_stale: false, made: 0 };
         assert_eq!(h.touched_by("iterm_connect|wire1/A|clk|clkbuf/Y"), SkipsTouch::ClockNetwork);
         assert_eq!(h.touched_by("iterm_connect|u1/A|const0|u1/A"), SkipsTouch::Constants);
         assert_eq!(h.touched_by("iterm_disconnect|u2/A|gclk|u2/A"), SkipsTouch::Constants, "a clock net holding a constant");
@@ -755,6 +759,12 @@ pub struct TimerLog {
 pub struct JournalState {
     pub invalid: BTreeSet<String>,
     pub sdc_nets: BTreeSet<String>,
+    /// The instances made or given another master and the nets touched since the level began, when
+    /// every netlist edit since was one [`CliDesign::refresh_touched`] described: what an undo has
+    /// to read again. `None` after any other edit.
+    pub edited: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    /// The held skips the level found: which walk, and whether the clock network was stale.
+    pub skips: Option<(u64, bool)>,
 }
 
 /// The nets an instance's deletion disconnects besides the ones the edit already accounts for
@@ -810,6 +820,7 @@ impl<'a> CliDesign<'a> {
             gr_error: None,
             undoing: false,
             skips: None,
+            skips_made: 0,
             area: 0.0,
             skip_log: false,
         }
@@ -833,6 +844,7 @@ impl CliDesign<'_> {
 
     /// After an edit: the timer's netlist and the pin order read again from the database.
     pub fn refresh(&mut self) -> Result<(), String> {
+        self.edit_unlisted();
         if self.timer.on || self.skip_log {
             let raw = self.take_edit_log();
             self.timer.raw_pending.extend(raw);
@@ -909,6 +921,10 @@ impl CliDesign<'_> {
         crate::prof::items(0, touched.len() as u64);
         if std::env::var_os("VYGES_RSZ_FULL_REFRESH").is_some() {
             return self.refresh();
+        }
+        if let Some((insts, nets)) = self.journal.last_mut().and_then(|s| s.edited.as_mut()) {
+            insts.extend(new_insts.iter().cloned());
+            nets.extend(touched.iter().cloned());
         }
         // the edit's callbacks, for the replay (the timer still takes them, in order)
         if self.timer.on || self.skip_log {
@@ -1263,6 +1279,7 @@ impl CliDesign<'_> {
         if !self.timer.hold_order || std::env::var_os("VYGES_RSZ_FULL_REFRESH").is_some() {
             return self.refresh();
         }
+        self.edit_unlisted();
         let _p = crate::prof::Span::new(0);
         // the edit's callbacks are behind this refresh: none is replayed by the next
         if self.timer.on || self.skip_log {
@@ -1336,6 +1353,152 @@ impl CliDesign<'_> {
         }
         self.inst_pos = Some((std::sync::Weak::new(), ord));
         Some(Edited { nl, changed: true, old: kept, joined: HashMap::new() })
+    }
+
+    /// After a journal level's undo: the skips held when it began describe the design again, so
+    /// the same ones held still stand, as stale as they were. Ones walked since may not describe
+    /// what the undo brought back: computed again.
+    fn skips_undone(&mut self, found: Option<(u64, bool)>) {
+        match (self.skips.as_mut(), found) {
+            (Some(h), Some((made, stale))) if h.made == made => h.clock_stale = stale,
+            _ => self.skips = None,
+        }
+    }
+
+    /// A netlist edit the open journal level does not list: its undo reads the design whole.
+    fn edit_unlisted(&mut self) {
+        if let Some(s) = self.journal.last_mut() {
+            s.edited = None;
+        }
+    }
+
+    /// After a journal level's undo in held order: only what the level edited is read again
+    /// (`edited`: instances, nets); what it made is gone, its slots left EMPTY, nothing else moved.
+    /// A hold repair undoes most of what it tries, and the full read (then a second one, for the
+    /// order the next insertion extends) was the design twice per buffer tried.
+    fn refresh_undone(&mut self, edited: Option<(BTreeSet<String>, BTreeSet<String>)>) -> Result<(), String> {
+        if !self.timer.hold_order || std::env::var_os("VYGES_RSZ_FULL_REFRESH").is_some() {
+            return self.refresh();
+        }
+        if self.timer.on || self.skip_log {
+            let raw = self.take_edit_log();
+            self.timer.raw_pending.extend(raw);
+        }
+        let (insts, nets) = edited.clone().unwrap_or_default();
+        let Some((made_again, gone)) = edited.and_then(|_| self.undone_netlist(&insts, &nets)) else {
+            let outer = self.journal.last_mut().and_then(|s| s.edited.take());
+            self.refresh()?;
+            // the level around this one stands as it was when this one began
+            if let Some(s) = self.journal.last_mut() {
+                s.edited = outer;
+            }
+            // ⚠️ O(design): read once, so the next edit is made in place
+            self.inst_pos = DbOrder::read(self.db, &self.netlist).map(|ord| (std::sync::Arc::downgrade(&self.netlist), ord));
+            return Ok(());
+        };
+        for (inst, master) in &gone {
+            for (term, _) in self.db.master_mterms(master).map_err(|e| e.to_string())? {
+                self.info.pin_id.remove(&format!("{inst}/{term}"));
+            }
+            self.info.dont_touch_insts.remove(inst);
+            self.info.fixed_insts.remove(inst);
+        }
+        for n in &nets {
+            self.info.dont_touch.remove(n);
+            self.info.abutment.remove(n);
+            self.info.unplaced_sig_type.remove(n);
+        }
+        let stay: Vec<String> = insts.iter().filter(|i| !gone.iter().any(|(g, _)| g == *i)).cloned().collect();
+        let r = self.refresh_finish(made_again, &stay, &nets);
+        self.refreshed(&nets);
+        r
+    }
+
+    /// [`CliDesign::refresh_undone`]'s netlist with the instances gone (and the masters they had);
+    /// `None` (nothing changed but the order dropped) when the kept order does not bear it out.
+    ///
+    /// Rule: an undo gives every object that stays its id back with its name, so a net's slot is
+    /// found by id and its name read again (a buffer at a port trades two names).
+    #[allow(clippy::type_complexity)]
+    fn undone_netlist(&mut self, insts: &BTreeSet<String>, nets: &BTreeSet<String>) -> Option<(Edited, Vec<(String, String)>)> {
+        use vyges_sta::netlist::Net;
+        let mut ord = match self.inst_pos.take() {
+            Some((w, ord)) if std::sync::Weak::ptr_eq(&w, &std::sync::Arc::downgrade(&self.netlist)) => ord,
+            _ => return bail("an undo: no order kept for this netlist"),
+        };
+        let mut remaster = Vec::new();
+        let mut gone = Vec::new();
+        for i in insts {
+            let Some(k) = ord.inst_pos(i) else { return bail("an undo: an edited instance not listed") };
+            match self.db.inst_id(i) {
+                Ok(id) if ord.inst_id.get(i) == Some(&id) => remaster.push((k, self.db.inst_master(i))),
+                Ok(_) => return bail("an undo: an instance at another id"),
+                Err(_) => {
+                    ord.destroy_inst(i)?;
+                    gone.push((k, i.clone(), self.netlist.insts[k].1.clone()));
+                }
+            }
+        }
+        // the touched nets there are now, each at the slot its id was listed at
+        let mut now: Vec<(String, u32, usize)> = Vec::new();
+        for n in nets {
+            let Ok(id) = self.db.net_id(n) else { continue };
+            if self.db.net_is_special(n) {
+                if ord.net_slot.contains_key(n) {
+                    return bail("an undo: a listed net made special");
+                }
+                continue;
+            }
+            match ord.net_pos(id) {
+                Some(k) => now.push((n.clone(), id, k)),
+                None if self.db.net_iterms(n).is_empty() && self.db.net_bterms(n).is_empty() => {}
+                None => return bail("an undo: a net brought back"),
+            }
+        }
+        let listed: Vec<(&String, usize)> = nets.iter().filter_map(|n| Some((n, ord.net_slot_pos(n)?))).collect();
+        if now.iter().any(|(_, _, k)| !listed.iter().any(|(_, l)| l == k)) {
+            return bail("an undo: a net whose listed name was not touched");
+        }
+        let mut dead = Vec::new();
+        for (n, k) in &listed {
+            if !now.iter().any(|(_, _, j)| j == k) {
+                ord.destroy_net(n)?;
+                dead.push(*k);
+            }
+        }
+        // every old name out before any new one in: two slots may trade names
+        for (n, _) in &listed {
+            ord.net_slot.remove(*n);
+        }
+        let mut replaced = Vec::new();
+        for (n, id, k) in now {
+            ord.net_slot.insert(n.clone(), id);
+            let pins = read_net_pins(self.db, &n, &self.netlist.ports, &|i| ord.inst_pos(i))?;
+            if pins.is_empty() {
+                return bail("an undo: a listed net left pinless");
+            }
+            replaced.push((k, Net { name: n, pins }));
+        }
+        let changed = !gone.is_empty() || !dead.is_empty() || remaster.iter().any(|(k, m)| *m != self.netlist.insts[*k].1) || replaced.iter().any(|(k, n)| *n != *self.netlist.nets[*k]);
+        let kept = std::env::var_os("VYGES_RSZ_CHECK_REFRESH").is_some().then(|| self.netlist.clone());
+        let mut nl = std::sync::Arc::try_unwrap(std::mem::take(&mut self.netlist)).unwrap_or_else(|shared| (*shared).clone());
+        let d = &mut self.timer.slots;
+        d.insts.extend(remaster.iter().map(|(k, _)| *k).chain(gone.iter().map(|(k, ..)| *k)));
+        d.nets.extend(replaced.iter().map(|(k, _)| *k).chain(dead.iter().copied()));
+        for (k, m) in remaster {
+            std::sync::Arc::make_mut(&mut nl.insts[k]).1 = m;
+        }
+        for (k, ..) in &gone {
+            nl.insts[*k] = vyges_sta::netlist::inst("", "");
+        }
+        for k in dead {
+            nl.nets[k] = Net::default().into();
+        }
+        for (k, n) in replaced {
+            nl.nets[k] = n.into();
+        }
+        self.inst_pos = Some((std::sync::Weak::new(), ord));
+        Some((Edited { nl, changed, old: kept, joined: HashMap::new() }, gone.into_iter().map(|(_, i, m)| (i, m)).collect()))
     }
 
     /// The rest of [`CliDesign::refresh_touched`] on an edited netlist: the per-net and
@@ -1431,7 +1594,8 @@ impl CliDesign<'_> {
     pub fn hold_skips(&mut self, skips: vyges_est::placement::Skips) -> Result<(), String> {
         let clock_nets = skips.clock_nets().iter().cloned().collect();
         let nets = skips.constant_pins().iter().map(|p| self.net_of_load(p)).filter(|n| !n.is_empty()).collect();
-        self.skips = Some(HeldSkips { skips, nets, clock_nets, clock_stale: false });
+        self.skips_made += 1;
+        self.skips = Some(HeldSkips { skips, nets, clock_nets, clock_stale: false, made: self.skips_made });
         if !self.skip_log && !self.timer.on {
             self.db.edit_log_start().map_err(|e| e.to_string())?;
             self.timer.replay_ok = false;
@@ -1665,13 +1829,12 @@ impl CliDesign<'_> {
         let guides = self.gr.as_ref().and_then(|gr| gr.after.eco.last()).map(Vec::as_slice);
         let had_changes = journal_level_changed(guides, !self.db.eco_is_empty().map_err(|e| e.to_string())?);
         self.db.eco_undo().map_err(|e| e.to_string())?;
-        // An undo can bring back what the held skips no longer describe: computed again.
-        self.skips = None;
         let s = self.journal.pop().ok_or("undoEco without beginEco")?;
+        self.skips_undone(s.skips);
         // the estimates stand: a restored net is estimated again from its restored guides
         self.parasitics.commit();
         self.sdc_nets = s.sdc_nets;
-        self.refresh()?;
+        self.refresh_undone(s.edited)?;
         self.undoing = true;
         self.pull_edits();
         self.undoing = false;
@@ -1837,7 +2000,8 @@ impl vyges_rsz::design::Design for CliDesign<'_> {
             let h = self.skips.take().expect("held");
             let skips = h.skips.with_clock_network_now(self.db, &timing)?;
             let clock_nets = skips.clock_nets().iter().cloned().collect();
-            self.skips = Some(HeldSkips { skips, nets: h.nets, clock_nets, clock_stale: false });
+            self.skips_made += 1;
+            self.skips = Some(HeldSkips { skips, nets: h.nets, clock_nets, clock_stale: false, made: self.skips_made });
             if trace {
                 eprintln!("VYGSKIPS|clock-walk|{net}|{}ms", t0.elapsed().as_millis());
             }
@@ -2181,7 +2345,7 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
             gr_trace(&format!("VYGR|eco|begin|{}", gr.after.eco.len()));
         }
         self.parasitics.begin();
-        self.journal.push(JournalState { invalid: self.invalid.clone(), sdc_nets: self.sdc_nets.clone() });
+        self.journal.push(JournalState { invalid: self.invalid.clone(), sdc_nets: self.sdc_nets.clone(), edited: Some(Default::default()), skips: self.skips.as_ref().map(|h| (h.made, h.clock_stale)) });
         Ok(())
     }
 
@@ -2192,7 +2356,18 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
             gr_trace(&format!("VYGR|eco|commit|{}", gr.after.eco.len()));
         }
         self.parasitics.commit();
-        self.journal.pop();
+        // an undo of the level around it undoes this one's edits too
+        let done = self.journal.pop().and_then(|s| s.edited);
+        match (self.journal.last_mut(), done) {
+            (Some(outer), Some((insts, nets))) => {
+                if let Some(e) = outer.edited.as_mut() {
+                    e.0.extend(insts);
+                    e.1.extend(nets);
+                }
+            }
+            (Some(outer), None) => outer.edited = None,
+            (None, _) => {}
+        }
         Ok(())
     }
 
@@ -2205,13 +2380,12 @@ impl vyges_rsz::repair_setup::SetupDesign for CliDesign<'_> {
         self.area = design_area(self.db);
         let had_changes = !self.db.eco_is_empty().map_err(|e| e.to_string())?;
         self.db.eco_undo().map_err(|e| e.to_string())?;
-        // An undo can bring back what the held skips no longer describe: computed again.
-        self.skips = None;
         let s = self.journal.pop().ok_or("undoEco without beginEco")?;
+        self.skips_undone(s.skips);
         self.parasitics.restore();
         self.invalid = s.invalid;
         self.sdc_nets = s.sdc_nets;
-        self.refresh()?;
+        self.refresh_undone(s.edited)?;
         Ok(had_changes)
     }
 
@@ -2944,6 +3118,78 @@ NETS 2 ;\n    - in1 ( PIN in1 ) ( b1 A ) + USE SIGNAL ;\n    - n1 ( b1 Z ) ( b2 
         let mut design = super::CliDesign::new(&mut db, &rc, &liberty, &libs, &[], netlist, crate::scene_parasitics::SceneParasitics::default(), crate::timing::NetInfo::default());
         design.swap_master("b1", "BUF_X2").unwrap();
         assert!(design.stale_out_arcs().is_none_or(|m| m.is_empty()), "an edge kept the old cell: {:?}", design.stale_out_arcs());
+    }
+
+    /// Rule (`dbJournal::undo`): an undo destroys what the level made and gives every other object
+    /// back under its id, so in held order only the edited slots are read again: the timer is told
+    /// which (`slots`), and the netlist settled is the database's. A level committed into the one
+    /// around it is undone with it; an edit of unknown extent has the design read whole.
+    #[test]
+    fn an_undo_in_held_order_reads_only_what_the_level_edited() {
+        use vyges_rsz::design::Design;
+        use vyges_rsz::repair_setup::SetupDesign;
+        let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/long_wire");
+        let dir = std::env::temp_dir().join(format!("vyges-rsz-undo-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN fan ;\nUNITS DISTANCE MICRONS 2000 ;\n\
+DIEAREA ( 0 0 ) ( 200000 28000 ) ;\nROW ROW_0 core 0 0 N DO 500 BY 1 STEP 400 0 ;\nCOMPONENTS 4 ;\n\
+    - b1 BUF_X1 + PLACED ( 20000 0 ) N ;\n    - b2 BUF_X1 + PLACED ( 40000 0 ) N ;\n\
+    - b3 BUF_X2 + PLACED ( 60000 0 ) N ;\n    - b4 BUF_X1 + PLACED ( 80000 0 ) N ;\nEND COMPONENTS\n\
+PINS 1 ;\n    - in1 + NET in1 + DIRECTION INPUT + USE SIGNAL\n      + LAYER M1 ( -100 -100 ) ( 100 100 ) + PLACED ( 200 1400 ) N ;\nEND PINS\n\
+NETS 2 ;\n    - in1 ( PIN in1 ) ( b1 A ) + USE SIGNAL ;\n    - n1 ( b1 Z ) ( b2 A ) ( b3 A ) ( b4 A ) + USE SIGNAL ;\nEND NETS\nEND DESIGN\n";
+        std::fs::write(dir.join("d.def"), def).unwrap();
+        let mut db = vyges_opendb::Db::new();
+        db.read_lef(ex.join("cells.lef").to_str().unwrap()).unwrap();
+        db.read_def(dir.join("d.def").to_str().unwrap(), "default").unwrap();
+        let text = std::fs::read_to_string(ex.join("cells.lib")).unwrap();
+        let libs = crate::preamble::Libs { libs: vec![vyges_sta::liberty::Library::read(&vyges_sta::liberty_parse::parse(&text).unwrap()).unwrap()], ..Default::default() };
+        let netlist = vyges_grt::timer::netlist(&db);
+        let info = super::net_info(&db, &netlist).unwrap();
+        let (rc, liberty) = (vyges_est::rc::Rc::default(), vyges_est::liberty::LibertyClocks::default());
+        let mut d = super::CliDesign::new(&mut db, &rc, &liberty, &libs, &[], netlist, crate::scene_parasitics::SceneParasitics::default(), info);
+        d.start_timer_edits().unwrap();
+        d.hold_netlist_order(true).unwrap();
+        // the first edit reads the order; it stays
+        d.swap_master("b4", "BUF_X2").unwrap();
+        d.take_timer_edits();
+        let found = d.netlist_shared();
+        let found_info = d.net_info().clone();
+        let insert = |d: &mut super::CliDesign<'_>, loads: &[&str]| {
+            let loads: Vec<String> = loads.iter().map(|l| l.to_string()).collect();
+            d.insert_buffer_before_loads(Some("n1"), &loads, "BUF_X1", (50000, 0), "hold", false, "ALWAYS").unwrap()
+        };
+        for nested in [false, true] {
+            d.begin_journal().unwrap();
+            if nested {
+                d.begin_journal().unwrap();
+            }
+            let r = insert(&mut d, &["b3/A", "b4/A"]);
+            d.swap_master(&r.inst, "BUF_X4").unwrap();
+            d.swap_master("b2", "BUF_X4").unwrap();
+            if nested {
+                d.commit_journal().unwrap();
+            }
+            assert!(d.take_timer_edits().slots.is_some());
+            assert!(d.restore_journal().unwrap());
+            let slots = d.take_timer_edits().slots.expect("nothing read whole");
+            assert!(slots.insts.contains(&1) && !slots.insts.contains(&0), "b2 again, b1 not: {slots:?}");
+            // the pins are back, each reconnected one at the head of its net's list
+            let now = vyges_grt::timer::netlist(d.db);
+            assert_eq!((&d.netlist().insts[..4], &d.netlist().nets[..2]), (&now.insts[..], &now.nets[..]));
+            assert_eq!((&now.insts, now.nets[1].pins.len()), (&found.insts, found.nets[1].pins.len()));
+            assert!(d.netlist().insts[4..].iter().all(|i| i.0.is_empty()) && d.netlist().nets[2..].iter().all(|n| n.pins.is_empty()));
+            assert_eq!(*d.net_info(), found_info);
+        }
+        // an edit it cannot list: read whole, and the next edit is made in place again
+        d.begin_journal().unwrap();
+        d.swap_pins("b1", "A", "Z").unwrap();
+        d.restore_journal().unwrap();
+        assert!(d.take_timer_edits().slots.is_none());
+        insert(&mut d, &["b2/A"]);
+        assert!(d.take_timer_edits().slots.is_some());
+        d.hold_netlist_order(false).unwrap();
+        assert_eq!(*d.netlist, vyges_grt::timer::netlist(d.db));
     }
 
     /// Upstream rule (`dbInst::swapMaster` at 4155ac3): a swap between masters whose terminals

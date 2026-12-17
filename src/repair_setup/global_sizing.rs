@@ -288,11 +288,11 @@ struct GsEnv<'e> {
 }
 
 impl GsEnv<'_> {
-    fn trace(&self, line: String) {
+    fn trace(&self, line: impl FnOnce() -> String) {
         let Some(path) = std::env::var_os("VYGES_RSZ_GS_TRACE") else { return };
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "VYGG|{line}");
+            let _ = writeln!(f, "VYGG|{}", line());
         }
     }
 
@@ -399,15 +399,21 @@ impl GsEnv<'_> {
         gs.lambda = edges.iter().map(|&e| (v.key(e), 0.0)).collect();
         gs.endpoints = (0..v.g.vertices.len()).filter(|&x| v.s.is_endpoint(x)).map(|x| v.g.vname(x)).collect();
         gs.mu = vec![0.0; gs.endpoints.len()];
-        self.trace(format!("alloc|{}|{}", edges.len(), gs.endpoints.len()));
+        self.trace(|| format!("alloc|{}|{}", edges.len(), gs.endpoints.len()));
     }
 
     /// The endpoints' μ: `max(0, margin − slack)^p`, normalized to a max of 1.
     fn seed_mu(&self, gs: &mut Gs, v: &View<'_, '_>, cfg: &GlobalSizingConfig) {
         let mut mu_max_raw = 0.0f32;
+        // The endpoint vertex of each name, the first in vertex order: one pass, since a search of
+        // every vertex for each endpoint grows with the square of the design.
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for x in (0..v.g.vertices.len()).filter(|&x| v.s.is_endpoint(x)) {
+            at.entry(v.g.vname(x)).or_insert(x);
+        }
         for (k, name) in gs.endpoints.iter().enumerate() {
             // `Sta::slack(endpoint, max)` of the endpoint vertex.
-            let slack = (0..v.g.vertices.len()).find(|&x| &v.g.vname(x) == name && v.s.is_endpoint(x)).map_or(vyges_sta::search::INF_SLACK, |x| v.s.slack_of(x, MAX, None));
+            let slack = at.get(name).map_or(vyges_sta::search::INF_SLACK, |&x| v.s.slack_of(x, MAX, None));
             let gap = cfg.setup_slack_margin - slack;
             let mu = if gap > 0.0 { gap.powf(cfg.mu_exponent) } else { 0.0 };
             gs.mu[k] = mu;
@@ -419,7 +425,7 @@ impl GsEnv<'_> {
             }
         }
         for (k, name) in gs.endpoints.iter().enumerate() {
-            self.trace(format!("mu|{k}|{name}|{}", c_hex(f64::from(gs.mu[k]))));
+            self.trace(|| format!("mu|{k}|{name}|{}", c_hex(f64::from(gs.mu[k]))));
         }
     }
 
@@ -428,7 +434,7 @@ impl GsEnv<'_> {
         for e in v.data_edges() {
             let seed = v.edge_max_arc_delay(e).max(cfg.lambda_floor);
             gs.lambda.insert(v.key(e), seed);
-            self.trace(format!("seed|{}|{}", v.edge_name(e), c_hex(f64::from(seed))));
+            self.trace(|| format!("seed|{}|{}", v.edge_name(e), c_hex(f64::from(seed))));
         }
         self.seed_mu(gs, v, cfg);
     }
@@ -444,7 +450,7 @@ impl GsEnv<'_> {
             let d = v.edge_max_arc_delay(e);
             let (a_from, a_to) = (v.arrival(v.g.edges[e].from), v.arrival(v.g.edges[e].to));
             if a_from.abs() >= ARRIVAL_SENTINEL || a_to.abs() >= ARRIVAL_SENTINEL {
-                self.trace(format!("upd|{}|skip", v.edge_name(e)));
+                self.trace(|| format!("upd|{}|skip", v.edge_name(e)));
                 continue;
             }
             let arrival_diff = a_to - a_from;
@@ -454,7 +460,7 @@ impl GsEnv<'_> {
             let scale = 1.0 + alpha * g_clamped;
             let new = (lam * scale).max(cfg.lambda_floor);
             gs.lambda.insert(key, new);
-            self.trace(format!("upd|{}|{}", v.edge_name(e), c_hex(f64::from(new))));
+            self.trace(|| format!("upd|{}|{}", v.edge_name(e), c_hex(f64::from(new))));
         }
     }
 
@@ -485,7 +491,7 @@ impl GsEnv<'_> {
             for (_, k) in &ins {
                 in_sum += gs.lambda[k];
             }
-            self.trace(format!("pv|{name}|{}|{}|{}|{}", u8::from(ep.is_some()), c_hex(f64::from(target)), c_hex(f64::from(in_sum)), ins.len()));
+            self.trace(|| format!("pv|{name}|{}|{}|{}|{}", u8::from(ep.is_some()), c_hex(f64::from(target)), c_hex(f64::from(in_sum)), ins.len()));
             if ins.is_empty() {
                 continue;
             }
@@ -494,14 +500,14 @@ impl GsEnv<'_> {
                 for (e, k) in &ins {
                     let l = (gs.lambda[k] * scale).max(cfg.lambda_floor);
                     gs.lambda.insert(k.clone(), l);
-                    self.trace(format!("pl|{}|{}", v.edge_name(*e), c_hex(f64::from(l))));
+                    self.trace(|| format!("pl|{}|{}", v.edge_name(*e), c_hex(f64::from(l))));
                 }
             } else if target > 0.0 {
                 let share = target / ins.len() as f32;
                 for (e, k) in &ins {
                     let l = share.max(cfg.lambda_floor);
                     gs.lambda.insert(k.clone(), l);
-                    self.trace(format!("pl|{}|{}", v.edge_name(*e), c_hex(f64::from(l))));
+                    self.trace(|| format!("pl|{}|{}", v.edge_name(*e), c_hex(f64::from(l))));
                 }
             }
         }
@@ -534,7 +540,7 @@ impl GsEnv<'_> {
             let (l_med, a_med) = (leakages[mid], areas[mid]);
             gs.leak_scale = if a_med > 0.0 { l_med / a_med } else { 0.0 };
         }
-        self.trace(format!("leakscale|{}", c_hex(f64::from(gs.leak_scale))));
+        self.trace(|| format!("leakscale|{}", c_hex(f64::from(gs.leak_scale))));
     }
 
     /// Σλ over the gate-internal data arcs into a driver vertex (in-edges newest first) from the
@@ -590,7 +596,7 @@ impl GsEnv<'_> {
             let (l_med, t_med) = (leakages[lm], timings[tm]);
             if l_med <= 0.0 || t_med <= 0.0 { 1.0 } else { cfg.timing_bias * l_med / t_med }
         };
-        self.trace(format!("tw|{}", c_hex(f64::from(tw))));
+        self.trace(|| format!("tw|{}", c_hex(f64::from(tw))));
         tw
     }
 
@@ -637,7 +643,7 @@ impl GsEnv<'_> {
             let slack = v.s.slack_of(x, MAX, None);
             let b = if slack >= SLACK_SENTINEL { SLACK_SENTINEL } else { (slack - cfg.setup_slack_margin).max(0.0) / depth as f32 };
             gs.budget.insert(x, b);
-            self.trace(format!("bud|{}|{}|{}|{}|{}", v.g.vname(x), fwd[x], bwd[x], c_hex(f64::from(slack)), c_hex(f64::from(b))));
+            self.trace(|| format!("bud|{}|{}|{}|{}|{}", v.g.vname(x), fwd[x], bwd[x], c_hex(f64::from(slack)), c_hex(f64::from(b))));
         }
         Ok(())
     }
@@ -716,19 +722,19 @@ impl GsEnv<'_> {
             return;
         }
         let h = |x: f32| c_hex(f64::from(x));
-        self.trace(format!("snap|{}|{}|{}|{}|{}|{}|{}|{}", s.inst, s.cur_cell, h(s.cur_leakage), h(s.budget), s.outputs.len(), s.upstream.len(), s.inputs.len(), s.candidates.len()));
+        self.trace(|| format!("snap|{}|{}|{}|{}|{}|{}|{}|{}", s.inst, s.cur_cell, h(s.cur_leakage), h(s.budget), s.outputs.len(), s.upstream.len(), s.inputs.len(), s.candidates.len()));
         for o in &s.outputs {
-            self.trace(format!("out|{}|{}|{}|{}|{}|{}", s.inst, o.port, h(o.load_cap), h(o.lambda_sum), h(o.slew), h(o.drive_res)));
+            self.trace(|| format!("out|{}|{}|{}|{}|{}|{}", s.inst, o.port, h(o.load_cap), h(o.lambda_sum), h(o.slew), h(o.drive_res)));
         }
         for u in &s.upstream {
-            self.trace(format!("up|{}|{}|{}|{}|{}|{}", s.inst, u.in_port, u.drv_port, h(u.load_u), h(u.c_in_cur), h(u.lambda_u)));
+            self.trace(|| format!("up|{}|{}|{}|{}|{}|{}", s.inst, u.in_port, u.drv_port, h(u.load_u), h(u.c_in_cur), h(u.lambda_u)));
         }
         for i in &s.inputs {
             let d: String = i.drivers.iter().map(|d| format!("{},{},{},{};", h(d.cap), h(d.max_cap), h(d.cap_slack), u8::from(d.corner_ok))).collect();
-            self.trace(format!("in|{}|{}|{}|{d}", s.inst, i.in_port, h(i.old_cap)));
+            self.trace(|| format!("in|{}|{}|{}|{d}", s.inst, i.in_port, h(i.old_cap)));
         }
         for (c, l) in &s.candidates {
-            self.trace(format!("cand|{}|{c}|{}", s.inst, h(*l)));
+            self.trace(|| format!("cand|{}|{c}|{}", s.inst, h(*l)));
         }
     }
 
@@ -844,7 +850,7 @@ impl GsEnv<'_> {
             d.best_is_downsize = best_leak < s.cur_leakage;
         }
         let h = |x: f32| c_hex(f64::from(x));
-        self.trace(format!("dec|{}|{}|{}|{}|{}", d.inst, d.best_cell.as_deref().unwrap_or("-"), h(d.best_cost), h(d.baseline_cost), u8::from(d.best_is_downsize)));
+        self.trace(|| format!("dec|{}|{}|{}|{}|{}", d.inst, d.best_cell.as_deref().unwrap_or("-"), h(d.best_cost), h(d.baseline_cost), u8::from(d.best_is_downsize)));
         d
     }
 }
@@ -896,7 +902,7 @@ impl Repair<'_, '_> {
             if fuzzy_greater_equal(wns_now, cfg.setup_slack_margin) {
                 break;
             }
-            self.gs_env().trace(format!("iter|{iter}|{}|{}", c_hex(f64::from(wns_now)), c_hex(f64::from(iter_params.beta))));
+            self.gs_env().trace(|| format!("iter|{iter}|{}|{}", c_hex(f64::from(wns_now)), c_hex(f64::from(iter_params.beta))));
             let wns0 = wns_now;
             // `updateMultipliers`, `projectFlowBalance` (from the second pass), then the sweep's
             // budgets and snapshots: one read.
@@ -937,7 +943,7 @@ impl Repair<'_, '_> {
                 self.design.begin_journal().map_err(|e| Stop::error("RSZ-JOURNAL", e))?;
                 best_wns = current_wns;
             }
-            self.gs_env().trace(format!("iterend|{iter}|{moves}|{}|{}|{}|{}", c_hex(f64::from(wns0)), c_hex(f64::from(wns1)), u8::from(reject), u8::from(checkpoint)));
+            self.gs_env().trace(|| format!("iterend|{iter}|{moves}|{}|{}|{}|{}", c_hex(f64::from(wns0)), c_hex(f64::from(wns1)), u8::from(reject), u8::from(checkpoint)));
             if consec_reject >= 3 {
                 break;
             }
@@ -956,7 +962,7 @@ impl Repair<'_, '_> {
         }
         let wns_after = self.timing.worst().0;
         let outer_accept = fuzzy_greater_equal(wns_after, wns_pre);
-        self.gs_env().trace(format!("outer|{}|{}", c_hex(f64::from(wns_after)), u8::from(outer_accept)));
+        self.gs_env().trace(|| format!("outer|{}|{}", c_hex(f64::from(wns_after)), u8::from(outer_accept)));
         if outer_accept {
             self.design.commit_journal().map_err(|e| Stop::error("RSZ-JOURNAL", e))?;
         } else if self.design.restore_journal().map_err(|e| Stop::error("RSZ-JOURNAL", e))? {
@@ -1083,7 +1089,7 @@ impl Repair<'_, '_> {
             if r.best_cost < r.baseline_cost * (1.0 - tol) {
                 let cur = self.design.netlist().insts.iter().map(|i| &**i).find(|(n, _)| n == &r.inst).map(|(_, c)| c.clone()).unwrap_or_default();
                 self.gs_replace_cell(&r.inst, &cur, best)?;
-                self.gs_env().trace(format!("apply|{}|{best}", r.inst));
+                self.gs_env().trace(|| format!("apply|{}|{best}", r.inst));
                 moves += 1;
                 if r.best_is_downsize {
                     downsizes += 1;

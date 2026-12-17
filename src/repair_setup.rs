@@ -564,6 +564,20 @@ fn same_vertex(from: &Graph<'_>, g: &Graph<'_>, v: usize) -> Option<usize> {
     })
 }
 
+/// Each scene's endpoint vertices, all in scene 0's vertex order.
+fn endpoints_by_scene(gs: &[Graph<'_>], ss: &[Search<'_, '_>]) -> Result<Vec<Vec<usize>>, Stop> {
+    let first: Vec<usize> = (0..gs[0].vertices.len()).filter(|&v| ss[0].is_endpoint(v)).collect();
+    let mut out = vec![first];
+    for (g, s) in gs.iter().zip(ss).skip(1) {
+        let at: Option<Vec<usize>> = out[0].iter().map(|&v| same_vertex(&gs[0], g, v).filter(|&u| s.is_endpoint(u))).collect();
+        match at {
+            Some(at) if (0..g.vertices.len()).filter(|&v| s.is_endpoint(v)).count() == at.len() => out.push(at),
+            _ => return Err(timer_stop("the scenes' timing points differ: not modelled".into())),
+        }
+    }
+    Ok(out)
+}
+
 /// `Sta::slack(vertex[, rf], min_max)` over every scene: the fuzzily least over each scene's
 /// paths, a later scene's after an earlier's. `v` is scene 0's vertex.
 fn slack_over_scenes(gs: &[Graph<'_>], ss: &[Search<'_, '_>], v: usize, mm: usize, rf: Option<usize>) -> f32 {
@@ -868,7 +882,7 @@ fn edit_held<'n>(ctx: &Ctx<'n>, design: &dyn Design, held: HeldTiming<'n>, edits
     let mut last = Vec::with_capacity(graphs.len());
     for ((g, ck), s) in graphs.iter_mut().zip(clocks.iter_mut()).zip(searches) {
         let edited = g.take_edited();
-        if edited.swapped || edited.vertices.iter().any(|v| ck.contains(v) || g.ideal_clock.contains(v)) {
+        if edited.vertices.iter().any(|v| ck.contains(v) || g.ideal_clock.contains(v)) {
             *ck = clock_sets(ctx, g);
             edit_stat(|| "clock pins walked again".into());
         }
@@ -1111,6 +1125,19 @@ fn view_of_chain(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[B
     };
     let ideal0: BTreeSet<usize> = if scene == 0 { ideal.clone() } else { ideal.iter().filter_map(|&u| crate::timing::vertex_named(&gs[0], &g.vname(u), g.vertices[u].is_driver)).collect() };
     let to_scene0 = |u: usize| if scene == 0 { Some(u) } else { crate::timing::vertex_named(&gs[0], &g.vname(u), g.vertices[u].is_driver) };
+    // The pins that are not drivers of each instance on the chain, in vertex order: one pass over
+    // the vertices for the whole chain, not one for each stage.
+    let mut inst_loads: HashMap<usize, Vec<usize>> = chain.iter().filter_map(|(v, _)| match &g.vertices[*v].conn {
+        vyges_sta::netlist::Conn::Inst(k, _) => Some((*k, Vec::new())),
+        vyges_sta::netlist::Conn::Port(_) => None,
+    }).collect();
+    for (u, ux) in g.vertices.iter().enumerate().filter(|(_, ux)| !ux.is_driver) {
+        if let vyges_sta::netlist::Conn::Inst(k, _) = &ux.conn {
+            if let Some(loads) = inst_loads.get_mut(k) {
+                loads.push(u);
+            }
+        }
+    }
     let mut stages = Vec::with_capacity(n);
     for (i, (v, p)) in chain.iter().enumerate() {
         let vx = &g.vertices[*v];
@@ -1153,11 +1180,8 @@ fn view_of_chain(ctx: &Ctx<'_>, gs: &[Graph<'_>], ss: &[Search<'_, '_>], cs: &[B
         if i > 0 && vx.is_driver && !top_port {
             st.load_cap = g.load_cap(*v, design.parasitics(scene));
             // Each input pin of the instance, its net's drivers' capacitance checks.
-            for (u, ux) in g.vertices.iter().enumerate() {
-                let same = matches!(&ux.conn, vyges_sta::netlist::Conn::Inst(k, _) if Some(*k) == inst_index);
-                if !same || ux.is_driver {
-                    continue;
-                }
+            for &u in inst_index.and_then(|k| inst_loads.get(&k)).into_iter().flatten() {
+                let ux = &g.vertices[u];
                 let reg_clk = ux.cell.as_deref().and_then(|c| ctx.libs.link_cell(c)).zip(ux.port()).is_some_and(|(c, port)| c.arc_sets.iter().any(|a| a.from == port && matches!(a.role, Role::RegClkToQ | Role::LatchEnToQ)));
                 let scan = ux.cell.as_deref().and_then(|c| ctx.libs.link_cell(c)).zip(ux.port()).is_some_and(|(c, port)| is_scan_pin(c, port));
                 let checks = if scan || max_cap_skips_pin(reg_clk, Some(ideal.contains(&u))) {
@@ -2834,10 +2858,10 @@ struct HoldRepair<'c, 'd> {
     clk_tree_pins: Option<BTreeSet<String>>,
     /// Under -path_group, `ends1`: the endpoints the call repairs (fixed at its start).
     ends1: Option<BTreeSet<String>>,
-    /// The endpoints, scene 0's vertices in order, and the [`Timer::builds`] they were read at: a
+    /// The endpoints ([`endpoints_by_scene`]) and the [`Timer::builds`] they were read at: a
     /// hold buffer goes between a driver and its loads, so it neither is an endpoint nor makes or
     /// unmakes one, and neither does its undo or its resize.
-    end_vertices: (u64, Vec<usize>),
+    end_vertices: (u64, Vec<Vec<usize>>),
 }
 
 /// A fanout of a driver on a hold path, as `repairEndHold` reads it.
@@ -2963,27 +2987,29 @@ impl HoldRepair<'_, '_> {
     }
 
     /// `Sta::worstSlack(max)` ([`worst_slack`] of [`setup_ends`]), and `read` of the same graphs.
-    /// In one scene the endpoints are kept between reads and no name is made: it is asked three
-    /// times a buffer, and the list was a pass over every vertex each time.
+    /// The endpoints are kept between reads and no name is made: it is asked three times a buffer,
+    /// and the list was a pass over every vertex of every scene each time.
     fn worst_setup<R>(&mut self, read: impl FnOnce(&[Graph<'_>]) -> Result<R, Stop>) -> Result<(f32, R), Stop> {
         let ctx = self.ctx;
         let builds = self.timer.builds.clone();
         let check = self.timer.held_check();
         let (mut at, mut ends) = std::mem::take(&mut self.end_vertices);
         let (wns, r) = self.query_all(|gs, ss, cs| {
-            let wns = if gs.len() == 1 {
-                let (g, s) = (&gs[0], &ss[0]);
-                let walk = || (0..g.vertices.len()).filter(|&v| s.is_endpoint(v)).collect::<Vec<_>>();
-                let now = builds.load(std::sync::atomic::Ordering::Relaxed);
-                if at != now {
-                    (at, ends) = (now, walk());
-                } else if check && ends != walk() {
-                    return Err(Stop::refused("RSZ-EDIT", "a hold buffer moved an endpoint".into()));
-                }
-                crate::repair_timing::worst_of(ends.iter().map(|&v| s.wns_slack(v, true)))
-            } else {
-                worst_slack(&setup_ends(ctx, gs, ss, cs)?).0
-            };
+            let now = builds.load(std::sync::atomic::Ordering::Relaxed);
+            if at != now {
+                (at, ends) = (now, endpoints_by_scene(gs, ss)?);
+            } else if check && ends != endpoints_by_scene(gs, ss)? {
+                return Err(Stop::refused("RSZ-EDIT", "a hold buffer moved an endpoint".into()));
+            }
+            let wns = crate::repair_timing::worst_of((0..ends[0].len()).map(|i| {
+                // the least over the scenes, the earlier scene kept on a tie (`least_over_scenes`)
+                let mut slacks = ends.iter().zip(ss).map(|(e, s)| s.wns_slack(e[i], true));
+                let first = slacks.next().expect("a scene");
+                slacks.fold(first, |w, x| if fuzzy::less(x, w) { x } else { w })
+            }));
+            if check && wns.to_bits() != worst_slack(&setup_ends(ctx, gs, ss, cs)?).0.to_bits() {
+                return Err(Stop::refused("RSZ-EDIT", "the worst slack of the kept endpoints is not the design's".into()));
+            }
             Ok((wns, read(gs)?))
         })?;
         self.end_vertices = (at, ends);
@@ -3540,6 +3566,24 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
     };
     let mut r = Repair::new(ctx, design, args)?;
     r.max_area = max_area;
+    // one graph and one search per scene, edited in place from step to step: made again at every step, they
+    // were most of the time on a large design
+    r.timer.hold(r.design)?;
+    let ran = repair_phases(&mut r, ctx, args);
+    // the design goes back in the database's order on a stop too; the stop is what is reported
+    let finished = r.timer.finish(r.design);
+    ran?;
+    finished?;
+    // RSZ-0051's count: every resize, VT swaps and up-match sizes too.
+    r.out.resized = r.committer.committed(Move::SizeUp) + r.committer.committed(Move::SizeDownFanout) + r.committer.committed(Move::SizeUpMatch) + r.committer.committed(Move::VtSwap);
+    r.out.removed = r.committer.committed(Move::Unbuffer);
+    r.out.inserted = r.committer.committed(Move::Buffer);
+    r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    Ok(r.out)
+}
+
+/// `Optimizer::run` on a timed design: the trackers, each phase, the final report.
+fn repair_phases<'c>(r: &mut Repair<'c, '_>, ctx: &'c Ctx<'c>, args: &'c Args) -> Result<(), Stop> {
     // `SetupLegacyBase::start`: with the move tracker on, `captureInitialSlackDistribution` (and
     // `captureOriginalEndpointSlack`, read only by the level-2 profiles) after RSZ-0099.
     // A policy alone with no legacy start captures nothing here (GLOBAL_SIZING never does: "No
@@ -3638,12 +3682,7 @@ pub fn repair_setup(ctx: &Ctx<'_>, design: &mut dyn SetupDesign, args: &Args) ->
         })?;
         let _ = std::fs::write(path, text);
     }
-    // RSZ-0051's count: every resize, VT swaps and up-match sizes too.
-    r.out.resized = r.committer.committed(Move::SizeUp) + r.committer.committed(Move::SizeDownFanout) + r.committer.committed(Move::SizeUpMatch) + r.committer.committed(Move::VtSwap);
-    r.out.removed = r.committer.committed(Move::Unbuffer);
-    r.out.inserted = r.committer.committed(Move::Buffer);
-    r.out.levels = r.timer.inc[0].levels.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    Ok(r.out)
+    Ok(())
 }
 
 impl Repair<'_, '_> {
