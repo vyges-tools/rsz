@@ -66,16 +66,82 @@ pub fn equiv_cells(c1: &Cell, c2: &Cell) -> Option<bool> {
             return Some(false);
         }
     }
-    if c1.has_seq_bank || c2.has_seq_bank || c1.has_statetable || c2.has_statetable {
+    if c1.has_seq_bank || c2.has_seq_bank {
         return None;
     }
     if !equiv_cell_sequentials(c1, c2)? {
         return Some(false);
     }
+    if !equiv_cell_statetables(c1, c2) {
+        return Some(false);
+    }
+    // Timing arc equivalence is required when the cell has no functions.
     if !c1.ports.iter().any(|p| p.function.is_some()) {
-        return None;
+        return equiv_cell_timing_arc_sets(c1, c2);
     }
     Some(true)
+}
+
+/// `equivCellTimingArcSets`: the same number of arc sets, and each of `c1`'s found in `c2`
+/// (`findTimingArcSet`, an equal key under `timingArcSetLess`) and `TimingArcSet::equiv` to it —
+/// together: from and to ports by name and direction, the role (by timing type for the roles this
+/// reader folds into one), `when` (structurally), `sdf_cond`, `sdf_cond_start`, `sdf_cond_end`,
+/// the mode, and the arcs' edges in order. `None` where an arc set's edges are not known (an
+/// arc-less role other than the pulse width checks) or a `when` does not parse.
+fn equiv_cell_timing_arc_sets(c1: &Cell, c2: &Cell) -> Option<bool> {
+    if c1.arc_sets.len() != c2.arc_sets.len() {
+        return Some(false);
+    }
+    let port_dir = |c: &Cell, n: &str| c.port(n).map(|p| dir_key(p.direction, p.three_state.is_some()));
+    let keys_known = |c: &Cell| c.arc_set_keys.len() == c.arc_sets.len() && c.arc_set_keys.iter().all(|k| k.edges.is_some());
+    if !keys_known(c1) || !keys_known(c2) {
+        return None;
+    }
+    for (a, ka) in c1.arc_sets.iter().zip(&c1.arc_set_keys) {
+        let ca = parse(a.cond.as_ref()).ok()?;
+        let mut found = false;
+        for (b, kb) in c2.arc_sets.iter().zip(&c2.arc_set_keys) {
+            let same_role = a.role == b.role && (a.role != vyges_sta::liberty::Role::Other || a.timing_type == b.timing_type);
+            if !(a.from == b.from && a.to == b.to && port_dir(c1, &a.from) == port_dir(c2, &b.from) && port_dir(c1, &a.to) == port_dir(c2, &b.to) && same_role && ka == kb) {
+                continue;
+            }
+            if FuncExpr::equiv(ca.as_ref(), parse(b.cond.as_ref()).ok()?.as_ref()) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// `equivCellStatetables`: both without a statetable, or both with one whose input ports and
+/// internal ports are pairwise `LibertyPort::equiv` (name, direction, power/ground type) and whose
+/// rows are pairwise equal, value by value.
+fn equiv_cell_statetables(c1: &Cell, c2: &Cell) -> bool {
+    match (&c1.statetable, &c2.statetable) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            statetable_ports_equiv(c1, &a.input_ports, c2, &b.input_ports, true)
+                && statetable_ports_equiv(c1, &a.internal_ports, c2, &b.internal_ports, false)
+                && a.table == b.table
+        }
+        _ => false,
+    }
+}
+
+/// `equivCellPortSeq` over a statetable's ports, by name: the same count and, pairwise, the same
+/// name and direction. An input port is the cell's or its test cell's; an internal node that is no
+/// port of the cell is the port the reader made for it (direction unknown). Statetable ports are
+/// never power or ground pins.
+fn statetable_ports_equiv(c1: &Cell, n1: &[String], c2: &Cell, n2: &[String], inputs: bool) -> bool {
+    let dir = |c: &Cell, n: &str| -> &'static str {
+        let p = c.port(n).or_else(|| if inputs { c.test_cell.as_deref().and_then(|t| t.port(n)) } else { None });
+        p.map_or("unknown", |p| dir_key(p.direction, p.three_state.is_some()))
+    };
+    n1.len() == n2.len() && n1.iter().zip(n2).all(|(a, b)| a == b && dir(c1, a) == dir(c2, b))
 }
 
 /// `equivCellSequentials`: pairwise in order, the same kind (register or latch), clock, data,
@@ -490,11 +556,62 @@ mod tests {
         assert_eq!(equiv_cells(a, d), Some(false));
     }
 
+    // Rule (sta equivCellStatetables): two statetables are equivalent when their input and
+    // internal ports pair up by name and direction and their rows are equal value by value; a
+    // cell with one is never equivalent to a cell without. (Clock gates of one family carry the
+    // same statetable and so share a class: cts sizes its clock gate sinks within it.)
+    #[test]
+    fn statetables_decide_equivalence() {
+        let cg = |n: &str, table: &str| {
+            format!(
+                r#"cell ({n}) {{ clock_gating_integrated_cell : "latch_posedge"; statetable (" CK E ", " IQ ") {{ table : "{table}" ; }}
+                  pin (CK) {{ direction : input; clock_gate_clock_pin : true; }} pin (E) {{ direction : input; clock_gate_enable_pin : true; }}
+                  pin (GCK) {{ direction : output; function : "(CK * IQ)"; }} }}"#
+            )
+        };
+        let t = "L L : - : L , L H : - : H , H - : - : N";
+        let plain = r#"cell (P) { pin (CK) { direction : input; } pin (E) { direction : input; } pin (GCK) { direction : output; function : "(CK * IQ)"; } }"#;
+        let l = lib(&format!("library (t) {{ {} {} {} {plain} }}", cg("G1", t), cg("G2", t), cg("G3", "L L : - : L , L H : - : H , H - : - : H")));
+        let c = |n: &str| &l.libs[0].cells[n];
+        assert_eq!(equiv_cells(c("G1"), c("G2")), Some(true));
+        assert_eq!(equiv_cells(c("G1"), c("G3")), Some(false), "a different next value");
+        assert_eq!(equiv_cells(c("G1"), c("P")), Some(false), "one statetable, one none");
+    }
+
+    // Rule (sta equivCells): a cell with no function (a clock gate whose output has only a
+    // state_function) needs equivalent timing arc sets — same count, and each found in the other
+    // with the same ports, role, when, sdf conditions and arc edges. A pulse width check's arcs are
+    // one per constraint table present; a check whose arcs this reader does not make (skew)
+    // leaves the comparison undecided. (nochange makes no arc set at all, upstream and here.)
+    #[test]
+    fn function_less_cells_compare_their_timing_arc_sets() {
+        let t = "lu_table_template (c) { variable_1 : related_pin_transition ; index_1 (\"0, 1\") ; }";
+        let cell = |n: &str, sdf: &str, pw: &str| {
+            format!(
+                r#"cell ({n}) {{ pin (CK) {{ direction : input; clock : true;
+                  timing () {{ related_pin : "CK" ; timing_type : min_pulse_width ; sdf_cond : "{sdf}" ; {pw} }} }}
+                  pin (E) {{ direction : input; }}
+                  pin (GCK) {{ direction : output; state_function : "(CK & E)";
+                  timing () {{ related_pin : "CK" ; timing_sense : positive_unate ; timing_type : combinational_fall ;
+                    cell_fall (scalar) {{ values ("1") ; }} fall_transition (scalar) {{ values ("1") ; }} }} }} }}"#
+            )
+        };
+        let rise = r#"rise_constraint (c) { values ("1, 1") ; }"#;
+        let both = r#"rise_constraint (c) { values ("1, 1") ; } fall_constraint (c) { values ("1, 1") ; }"#;
+        let l = lib(&format!("library (t) {{ {t} {} {} {} {} }}", cell("A", "E == 1'b1", rise), cell("B", "E == 1'b1", rise), cell("C", "E == 1'b0", rise), cell("D", "E == 1'b1", both)));
+        let c = |n: &str| &l.libs[0].cells[n];
+        assert_eq!(equiv_cells(c("A"), c("B")), Some(true));
+        assert_eq!(equiv_cells(c("A"), c("C")), Some(false), "another sdf_cond");
+        assert_eq!(equiv_cells(c("A"), c("D")), Some(false), "a second pulse width arc");
+        let nc = lib(&format!("library (t) {{ {t} {} }}", cell("N", "x", "").replace("min_pulse_width", "skew_rising")));
+        assert_eq!(equiv_cells(&nc.libs[0].cells["N"], &nc.libs[0].cells["N"]), None, "skew arcs are not made here");
+    }
+
     // Rule: a comparison this crate cannot decide makes BOTH classes undecided — the first
     // member must not silently lose a member it may have.
     #[test]
     fn an_undecided_comparison_marks_the_existing_class_too() {
-        let st = r#"cell (S2) { statetable ("D", "IQ") { table : "H : - : H" ; } pin (D) { direction : input ; } pin (Q) { direction : output ; function : "IQ" ; } }"#;
+        let st = r#"cell (S2) { ff_bank (IQ, IQN, 2) { clocked_on : "D" ; next_state : "D" ; } pin (D) { direction : input ; } pin (Q) { direction : output ; function : "IQ" ; } }"#;
         let s1 = r#"cell (S1) { pin (D) { direction : input ; } pin (Q) { direction : output ; function : "IQ" ; } }"#;
         let e = make_equiv_cells(&lib(&format!("library (t) {{ {s1} {st} }}")));
         assert!(e.undecided.contains("S1") && e.undecided.contains("S2"), "{:?}", e.undecided);
