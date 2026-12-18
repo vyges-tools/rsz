@@ -487,7 +487,7 @@ dependencies = [
 [[package]]
 name = "vyges-events"
 version = "0.1.57"
-source = "git+https://github.com/vyges-tools/events?branch=main#6a821f04a32071c278d50a6b4b81e76e49a1fd5e"
+source = "git+https://github.com/vyges-tools/events?branch=main#1449cfbf9ad31f09063b72548c2704c1293fcdb4"
 dependencies = [
  "libc",
  "serde",
